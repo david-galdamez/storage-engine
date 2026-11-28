@@ -20,6 +20,10 @@
 //! it can free pages, rewrite or split the parent, and shrink the tree. No
 //! non-root node is left empty (ADR 0005, invariant 8). The descent is shared: `descend` finds the leaf for a key or the
 //! first or last leaf of the tree, and the range cursor reuses it to seek.
+//!
+//! `create`, `put` and `delete` each run as one pager operation
+//! ([`Pager::atomic`]): one WAL record, applied whole or not at all (ADR 0006,
+//! ADR 0005 amendment 5).
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -210,14 +214,22 @@ pub struct BTree {
 
 impl BTree {
     /// Creates a new empty tree: allocates one page, formats it as an empty
-    /// leaf with no next leaf (ADR 0005, invariant 1) and writes it. Does not
+    /// leaf with no next leaf (ADR 0005, invariant 1) and writes it. Runs as
+    /// one pager operation, so it writes one WAL record (ADR 0006). Does not
     /// sync.
     ///
     /// # Errors
     ///
-    /// - [`BTreeError::Pager`] if the page cannot be allocated or written.
+    /// - [`BTreeError::Pager`] if the page cannot be allocated or written, if
+    ///   the commit fails, or if the pager is poisoned (see
+    ///   [`Pager::atomic`]).
     /// - [`BTreeError::Node`] if formatting the leaf fails.
     pub fn create(pager: &mut Pager) -> Result<Self, BTreeError> {
+        pager.atomic(Self::create_inner)
+    }
+
+    /// Body of [`BTree::create`], run inside one pager operation.
+    fn create_inner(pager: &mut Pager) -> Result<Self, BTreeError> {
         let root = pager.allocate_page()?;
         let mut buffer = page_buffer(pager);
 
@@ -331,36 +343,38 @@ impl BTree {
     /// A value that does not fit inline (`fits_inline` is false) is written
     /// to a new overflow chain first, and the leaf cell then holds its length
     /// and first page. If the key already existed with a value in overflow,
-    /// the old chain is freed only after the leaf (and any split pages) were
-    /// written, so a crash can leak pages but never leaves a cell pointing to
-    /// a freed page. Inline to overflow, overflow to inline and overflow to
-    /// overflow all work. If the leaf insert or the split fails after the
-    /// chain was written, the new chain's pages are orphaned (no WAL yet).
+    /// the old chain is freed after the leaf (and any split pages) were
+    /// written. Inline to overflow, overflow to inline and overflow to
+    /// overflow all work.
     ///
-    /// A split writes several pages and there is no WAL yet (Phase 3). The
-    /// whole split is planned in memory first, so an error while planning
-    /// writes nothing, but it can leave allocated pages unused. A crash or an
-    /// I/O error between the writes can leave the tree inconsistent. The pages
-    /// are written in an order that keeps the tree readable as long as
-    /// possible: new pages first, then the split leaf, then its ancestors
-    /// bottom-up, so a modified root comes last. Does not sync.
+    /// The whole put is one atomic pager operation (ADR 0006, ADR 0005
+    /// amendment 5): one WAL record, and a failure at any point changes
+    /// nothing. The pages are still written in an order that keeps the tree
+    /// readable (new pages first, then the split leaf, then its ancestors
+    /// bottom-up, so a modified root comes last), but that order is not
+    /// visible after a crash: the operation is applied whole or not at all.
+    /// Does not sync.
     ///
     /// # Errors
     ///
     /// - [`BTreeError::KeyTooLarge`] if `key` is longer than `max_key_len`.
     /// - [`BTreeError::ValueTooLarge`] if `value` is longer than `u32::MAX`
     ///   bytes. Nothing is read or written.
-    /// - [`BTreeError::Pager`] if a read, an allocation or a write fails or a
-    ///   checksum is wrong. If this happens during a split, pages may already
-    ///   be allocated or written.
+    /// - [`BTreeError::Pager`] if a read, an allocation or a write fails, a
+    ///   checksum is wrong, the commit fails, or the pager is poisoned (see
+    ///   [`Pager::atomic`]).
     /// - [`BTreeError::Node`] if a node on the path does not decode.
     /// - [`BTreeError::CorruptTree`] if the root or a child is not a B+Tree
     ///   node, the descent is deeper than the maximum height, a node that
-    ///   must split has too few entries, or a parent does not lead to the
-    ///   child it was reached through, or the old overflow chain is corrupt
-    ///   (checked while freeing it, after the new value was written, so the
-    ///   put took effect and the pages before the bad one are freed).
+    ///   must split has too few entries, a parent does not lead to the child
+    ///   it was reached through, or the old overflow chain is corrupt. A
+    ///   corrupt old chain aborts the put: the new value is not stored.
     pub fn put(self, pager: &mut Pager, key: &[u8], value: &[u8]) -> Result<bool, BTreeError> {
+        pager.atomic(|p| self.put_inner(p, key, value))
+    }
+
+    /// Body of [`BTree::put`], run inside one pager operation.
+    fn put_inner(self, pager: &mut Pager, key: &[u8], value: &[u8]) -> Result<bool, BTreeError> {
         let page_size = pager.page_size();
 
         let max = max_key_len(page_size);
@@ -438,9 +452,8 @@ impl BTree {
     ///
     /// The descent is the one of [`BTree::get`]. The cell is removed in the
     /// leaf's page buffer and the page is written once. If the value was in an
-    /// overflow chain, the chain is freed only after the leaf was written, so a
-    /// crash can leak pages but never leaves a cell pointing to a freed page
-    /// (ADR 0005, invariant 7).
+    /// overflow chain, the chain is freed after the leaf was written (ADR
+    /// 0005, invariant 7).
     ///
     /// If the leaf is not the root and ends up underfull (ADR 0005, amendment
     /// 3), it is merged into a sibling with the same parent, or the two are
@@ -449,10 +462,14 @@ impl BTree {
     /// merge that empties the root collapses the tree by one level (the root
     /// page id does not change). A redistribution whose new separator does not
     /// fit in the parent splits the parent, which can allocate pages and add a
-    /// level. The pages are written new pages first, then changed pages
-    /// bottom-up with the root last, the emptied pages are freed after that,
-    /// and the value's chain last, so a crash can leak pages but nothing
-    /// points to a freed page. Does not sync.
+    /// level.
+    ///
+    /// The whole delete is one atomic pager operation (ADR 0006, ADR 0005
+    /// amendment 5): one WAL record when the key existed, and a failure at any
+    /// point changes nothing. The pages are written new pages first, then
+    /// changed pages bottom-up with the root last, the emptied pages are freed
+    /// after that, and the value's chain last, but that order is not visible
+    /// after a crash. Does not sync.
     ///
     /// Like `put`, `delete` needs `&mut Pager`, so it cannot run while a
     /// [`Cursor`](crate::storage::btree::cursor::Cursor) is alive:
@@ -472,16 +489,21 @@ impl BTree {
     ///
     /// # Errors
     ///
-    /// - [`BTreeError::Pager`] if a read, an allocation or a write fails or a
-    ///   checksum is wrong.
+    /// - [`BTreeError::Pager`] if a read, an allocation or a write fails, a
+    ///   checksum is wrong, the commit fails, or the pager is poisoned (see
+    ///   [`Pager::atomic`]).
     /// - [`BTreeError::Node`] if a node on the path does not decode.
     /// - [`BTreeError::CorruptTree`] if the root or a child is not a B+Tree
     ///   node, the descent is deeper than the maximum height, an internal node
     ///   has no cells or does not lead to the child it was reached through, or
-    ///   the old overflow chain is corrupt (checked while freeing it, after
-    ///   the pages were written, so the key is already deleted and the pages
-    ///   before the bad one are freed).
+    ///   the old overflow chain is corrupt. A corrupt chain aborts the
+    ///   delete: the key is not removed.
     pub fn delete(self, pager: &mut Pager, key: &[u8]) -> Result<bool, BTreeError> {
+        pager.atomic(|p| self.delete_inner(p, key))
+    }
+
+    /// Body of [`BTree::delete`], run inside one pager operation.
+    fn delete_inner(self, pager: &mut Pager, key: &[u8]) -> Result<bool, BTreeError> {
         if key.len() > max_key_len(pager.page_size()) {
             return Ok(false);
         }
@@ -619,8 +641,8 @@ fn free_old_chain(pager: &mut Pager, old_chain: Option<(u32, PageId)>) -> Result
 }
 
 /// Pages planned by a split. Nothing is written until the whole split is
-/// planned, so a failure while planning leaves the existing pages unchanged
-/// (only allocated pages can be left unused).
+/// planned. The surrounding pager operation rolls everything back if a later
+/// step fails.
 #[derive(Debug, Default)]
 pub(super) struct Pending {
     /// Pages allocated by the split, with their final content.
@@ -635,11 +657,11 @@ pub(super) struct Pending {
 
 impl Pending {
     /// Writes the new pages first, then the existing pages bottom-up, then
-    /// frees the emptied pages. If a write fails, the tree can be
-    /// inconsistent until the WAL exists (Phase 3). The order keeps it
+    /// frees the emptied pages. If a write fails, the surrounding pager
+    /// operation aborts and the tree is unchanged. The order keeps the tree
     /// readable as long as possible: until the first existing page is
     /// written, the old tree is intact, and no page is freed while something
-    /// still points to it (a crash can only leak pages).
+    /// still points to it.
     pub(super) fn write_all(self, pager: &mut Pager) -> Result<(), BTreeError> {
         for (id, mut buffer) in self.new_pages.into_iter().chain(self.changed) {
             pager.write_page(id, &mut buffer)?;
@@ -682,10 +704,8 @@ struct SplitNode {
 ///    parent, splitting the parent (and its parent...) if it is full.
 ///
 /// All the pages are planned in memory and written at the end, new pages
-/// first and existing pages bottom-up (see [`Pending::write_all`]). No WAL
-/// exists yet, so a failure after an allocation can leave unused pages in the
-/// file, and a crash between the writes can leave the tree inconsistent until
-/// Phase 3.
+/// first and existing pages bottom-up (see [`Pending::write_all`]). A failure
+/// midway is rolled back by the surrounding pager operation.
 ///
 /// # Errors
 ///
@@ -949,7 +969,8 @@ fn place_root_split(
         source,
     };
 
-    // If a later step fails, the two pages stay allocated and unused.
+    // If a later step fails, the surrounding operation aborts and gives the
+    // two pages back.
     let left_id = pager.allocate_page()?;
     let right_id = pager.allocate_page()?;
     link_leaves(&mut left, right_id).map_err(node_error)?;

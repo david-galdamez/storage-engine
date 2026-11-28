@@ -914,4 +914,36 @@ mod tests {
         ensure!(std::fs::metadata(&wal)?.len() == len);
         Ok(())
     }
+
+    /// The B+Tree operations run through `Pager::atomic`, so a poisoned pager
+    /// must refuse every one of them with `PagerError::Poisoned`.
+    #[test]
+    fn poisoned_pager_rejects_btree_ops() -> Result<()> {
+        use crate::storage::btree::{BTree, error::BTreeError};
+
+        let dir = tempfile::tempdir()?;
+        let mut pager = Pager::create(&dir.path().join("p.db"), PagerOptions::default())?;
+        let tree = BTree::create(&mut pager)?;
+        tree.put(&mut pager, b"key", b"value")?;
+        pager.poisoned = true;
+
+        ensure!(matches!(
+            BTree::create(&mut pager),
+            Err(BTreeError::Pager(PagerError::Poisoned))
+        ));
+        ensure!(matches!(
+            tree.put(&mut pager, b"other", b"value"),
+            Err(BTreeError::Pager(PagerError::Poisoned))
+        ));
+        ensure!(matches!(
+            tree.delete(&mut pager, b"key"),
+            Err(BTreeError::Pager(PagerError::Poisoned))
+        ));
+        let mut out = Vec::new();
+        ensure!(matches!(
+            tree.get(&pager, b"key", &mut out),
+            Err(BTreeError::Pager(PagerError::Poisoned))
+        ));
+        Ok(())
+    }
 }

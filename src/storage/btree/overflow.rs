@@ -180,9 +180,8 @@ impl OverflowPageMut {
 ///
 /// `value` must not be empty: a value that needs overflow never is.
 ///
-/// There is no WAL yet (Phase 3). If an allocation or a write fails midway,
-/// the pages already written are not reachable from any leaf and stay in the
-/// file, unused.
+/// If an allocation or a write fails midway, the pages already written are
+/// rolled back by the surrounding pager operation.
 ///
 /// # Errors
 ///
@@ -288,8 +287,9 @@ fn read_chain(pager: &Pager, len: u32, first: PageId, out: &mut Vec<u8>) -> Resu
 /// overwrites the page (ADR 0003). The chain is validated as it goes, not
 /// before: if a page in the middle is corrupt, the pages before it are already
 /// freed when the error is returned. A second validating pass would avoid
-/// that at the cost of reading the chain twice. Corruption is rare and there
-/// is no WAL yet (Phase 3), so the single pass is used. Does not sync.
+/// that at the cost of reading the chain twice. Corruption is rare and the
+/// surrounding pager operation aborts on the error, undoing the frees, so the
+/// single pass is safe. Does not sync.
 ///
 /// # Errors
 ///

@@ -498,7 +498,7 @@ everything a crash leaves behind; it does report leaked pages through
 
 ## Amendment 5 (2026-11-27): atomic operations
 
-- Status: proposed (accepted with Phase 3, step 6)
+- Status: accepted (Phase 3, step 6, 2026-11-28)
 
 ADR 0006 adds a write-ahead log and `Pager::atomic`. Phase 3, step 6 wraps the
 bodies of `BTree::create`, `put` and `delete` in `pager.atomic`, so each one
@@ -506,7 +506,7 @@ is a single logged operation: every page it writes, allocates or frees,
 including the file header, is committed together or not at all, and is
 recovered after a crash. The split, merge and rebalance code does not change.
 
-Once step 6 lands:
+Since step 6:
 
 - The paragraph "Write order and crash windows" of amendment 3 (step 11b) and
   the crash windows in "Write and free order" (step 11a) no longer apply. The
