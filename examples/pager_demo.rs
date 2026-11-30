@@ -7,7 +7,7 @@
 //! ```
 //!
 //! `PATH` defaults to `target/pager-demo.db`. The pager refuses to overwrite
-//! an existing file, so pass `--force` to delete `PATH` first.
+//! an existing file, so pass `--force` to delete `PATH` and `PATH-wal` first.
 //!
 //! The file has five pages:
 //!
@@ -46,7 +46,7 @@ struct Args {
     /// Page size in bytes: a power of two from 512 to 65536.
     #[arg(long, default_value_t = 512)]
     page_size: u32,
-    /// Delete PATH first if it already exists.
+    /// Delete PATH and its -wal file first if they exist.
     #[arg(long)]
     force: bool,
 }
@@ -59,8 +59,9 @@ fn main() -> Result<()> {
     if args.path.exists() || wal.exists() {
         if !args.force {
             bail!(
-                "{} already exists; pass --force to delete it first",
-                args.path.display()
+                "{} or {} already exists; pass --force to delete it first",
+                args.path.display(),
+                wal.display()
             );
         }
         for p in [&args.path, &wal] {

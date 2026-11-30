@@ -57,7 +57,7 @@ See [AGENTS.md](../../AGENTS.md) sections 3 and 4.
 | 6   | Atomic B+Tree ops    | Wrap `BTree::create`, `put`, `delete` in `pager.atomic`; ADR 0005 amendment 5 accepted       | Ch. 5; Ch. 4 Propagating Splits and Merges         | Done   |
 | 7   | Crash tests          | WAL cut at every byte, partial and torn page applies, `verify_file` clean after each case    | Ch. 5 Recovery                                     | Done   |
 | 8   | Crash property test  | Random put/delete and a random crash point against a `BTreeMap` model                        | —                                                  | Done   |
-| 9   | REPL                 | "recovered N operations" message on open, `checkpoint` command, demo removes `-wal`          | —                                                  | To do  |
+| 9   | REPL                 | "recovered N operations" message on open, `checkpoint` command, writes no longer checkpoint, demo removes `-wal` | — | Done |
 | 10  | Docs                 | README roadmap, AGENTS.md section 9, inspect guide WAL section, ADR 0006 accepted             | —                                                  | To do  |
 
 One commit per step on `feat/wal`.
