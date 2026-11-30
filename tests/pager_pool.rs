@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use storage_engine_rs::storage::btree::{BTree, verify_tree};
 use storage_engine_rs::storage::pager::{
     disk::{Pager, PagerOptions},
     error::PagerError,
@@ -198,5 +199,25 @@ fn a_copy_taken_right_after_a_checkpoint_is_complete() -> Result<()> {
     for id in ids {
         ensure!(read(&reopened, id)? == read(&pager, id)?);
     }
+    Ok(())
+}
+
+#[test]
+fn a_repeated_get_in_a_deep_tree_is_served_from_the_pool() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut pager, _path) = open_pager(dir.path())?;
+    let tree = BTree::create(&mut pager)?;
+    for i in 0..5000u32 {
+        tree.put(&mut pager, format!("key-{i:05}").as_bytes(), b"value")?;
+    }
+    ensure!(verify_tree(&pager, tree)?.height >= 3, "tree is too short");
+
+    let mut out = Vec::new();
+    ensure!(tree.get(&pager, b"key-00250", &mut out)?);
+    let first = pager.pool_stats()?;
+    ensure!(tree.get(&pager, b"key-00250", &mut out)?);
+    let second = pager.pool_stats()?;
+    ensure!(second.misses == first.misses, "{first:?} -> {second:?}");
+    ensure!(second.hits > first.hits, "{first:?} -> {second:?}");
     Ok(())
 }

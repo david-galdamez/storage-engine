@@ -15,7 +15,7 @@ use crate::storage::{
         freelist::{decode_free_page, encode_free_page},
         op::OpState,
         page::{set_page_lsn, stamp_checksum, verify_checksum},
-        pool::BufferPool,
+        pool::{BufferPool, PoolStats},
         types::{PageId, PageSize},
     },
     wal::{
@@ -857,6 +857,16 @@ impl Pager {
             pool.insert(*id, image, true, |id, d| self.write_frame(id, d))?;
         }
         Ok(())
+    }
+
+    /// Returns a copy of the buffer pool counters.
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::PoolBusy`] if the pool is borrowed (not reachable).
+    pub fn pool_stats(&self) -> Result<PoolStats, PagerError> {
+        let pool = self.pool.try_borrow().map_err(|_| PagerError::PoolBusy)?;
+        Ok(pool.stats())
     }
 
     /// Sets the number of page frames of the buffer pool. Writes back every

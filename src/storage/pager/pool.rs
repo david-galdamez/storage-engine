@@ -210,7 +210,6 @@ impl BufferPool {
     }
 
     /// Returns a copy of the activity counters.
-    #[cfg(test)]
     #[must_use]
     pub const fn stats(&self) -> PoolStats {
         self.stats
