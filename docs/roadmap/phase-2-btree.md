@@ -13,8 +13,9 @@ verification).
 Out of scope: WAL and crash recovery (Phase 3; a crash during a split can
 corrupt a tree until then), buffer pool (Phase 4), the catalog itself
 (Phase 6; this phase only reserves its root in the file header), concurrency
-control, order-preserving key encoding for document types (Phases 5 and 8),
-prefix and suffix compression.
+control, order-preserving key encoding for document types (Phase 5 only
+defines `_id`, a UUID of 16 bytes big-endian, as a key; every other type moves
+to Phase 8), prefix and suffix compression.
 
 Reading (_Database Internals_): Ch. 2 B-Tree Basics (lookups, node splits,
 node merges); Ch. 4 Implementing B-Trees (page header, sibling links,

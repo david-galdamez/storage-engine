@@ -11,7 +11,7 @@ eventually vector tables for similarity search.
 > **Status:** Phases 0 to 4 are done: an on-disk pager with a buffer pool, a
 > persistent B+Tree behind a `StorageEngine` trait, and a write-ahead log that
 > makes every B+Tree operation atomic and durable across crashes, tested through
-> a REPL. Phase 5 (binary document format) is next. Nothing here is
+> a REPL. Phase 5 (binary document format) is in progress. Nothing here is
 > production-ready. The project has no final name yet.
 
 ---
@@ -103,7 +103,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 2     | B+Tree key-value storage engine behind a `StorageEngine` trait            | Done        |
 | 3     | Write-ahead log (WAL) and crash recovery                                  | Done        |
 | 4     | Buffer pool / page cache                                                  | Done        |
-| 5     | Binary document format with in-place field access, UUID `_id`             | Next        |
+| 5     | Binary document format with in-place field access, UUID `_id`             | In progress |
 | 6     | Databases, models (collections), catalog and per-model validation         | Planned     |
 | 7     | Query engine: JSON filters and projections                                | Planned     |
 | 8     | Secondary indexes: single-field, compound, unique                         | Planned     |
