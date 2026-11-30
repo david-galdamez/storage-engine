@@ -380,7 +380,7 @@ changes the decisions above.
 
 ## Amendment 2 (2026-11-30): buffer pool
 
-- Status: proposed (Phase 4, step 0; see ADR 0007)
+- Status: accepted (Phase 4, step 5, 2026-11-30; see ADR 0007)
 
 ADR 0007 adds a buffer pool inside the pager. The WAL format, the record
 protocol, recovery and the no-steal rule do not change. Two steps of this ADR

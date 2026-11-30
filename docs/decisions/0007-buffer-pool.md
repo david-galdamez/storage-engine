@@ -1,6 +1,6 @@
 # 0007. Buffer pool
 
-- Status: proposed (Phase 4, step 0, 2026-11-30)
+- Status: accepted (Phase 4, step 5, 2026-11-30)
 - Date: 2026-11-30
 
 ## Context
@@ -181,12 +181,12 @@ lost.
 ### Commit
 
 1. Encode, `Wal::append` (fsync). Unchanged.
-2. Install every image of the operation in the pool as a dirty frame (copy
-   into the frame; evictions may write back other dirty frames). Capacity 0
-   writes the images straight to the file, as `apply` does today.
-3. `set_len(page_count * page_size)` stays in commit, so the file length
+2. `set_len(page_count * page_size)` stays in commit, so the file length
    equals `page_count * page_size` while the pager runs and the checks of
    ADR 0003 amendment b keep working.
+3. Install every image of the operation in the pool as a dirty frame (copy
+   into the frame; evictions may write back other dirty frames). Capacity 0
+   writes the images straight to the file, as `apply` does today.
 4. Checkpoint if the WAL passed the threshold.
 
 A failure in step 2 or 3 poisons the pager, the same rule as today's `apply`.
@@ -199,14 +199,16 @@ dirty frames.
 ### Checkpoint
 
 Step 0 is new: **write back every dirty frame** (mark them clean), then the
-steps of ADR 0006 (fsync the data file, reset the WAL). A failure in step 0
+steps of ADR 0006 (fsync the data file, only under `SyncMode::Full`; reset the
+WAL). The checkpoint does nothing when the WAL is empty. A failure in step 0
 poisons the pager, like a failed fsync, because the WAL is the only copy of
 the unwritten frames and must not be reset. Reopening recovers them.
 
 `set_pool_capacity` writes back all dirty frames before it clears the pool.
-`Drop` runs the checkpoint as before, so it writes back too (best effort,
-skipped when poisoned). A poisoned pager that is dropped keeps its WAL, and
-recovery replays it on the next open.
+It is refused inside an operation (`OperationInProgress`) and on a poisoned
+pager. Clearing the pool resets its statistics. `Drop` runs the checkpoint as
+before, so it writes back too (best effort, skipped when poisoned). A poisoned
+pager that is dropped keeps its WAL, and recovery replays it on the next open.
 
 ### CLOCK
 
@@ -223,7 +225,13 @@ pins, Q2), so the hand always finishes within two turns.
 `FnMut(PageId, &[u8]) -> io::Result<()>` supplied by the pager,
 `write_back_all`, `clear` and `stats() -> PoolStats { hits, misses,
 evictions, write_backs }`. Keeping file I/O out of the pool makes it testable
-against a model.
+against a model. Inserting a page that is already cached overwrites its bytes
+in place and ORs `dirty` into the frame, so a clean refresh never hides an
+unwritten change.
+
+Observability: `Pager::pool_stats()` returns a copy of the counters, the REPL
+`stats` command prints `OK hits=N misses=N evictions=N write_backs=N`, and
+`PoolStats` is re-exported from `storage::pager`.
 
 ## Consequences
 
@@ -231,7 +239,7 @@ against a model.
   checkpoints is written to the data file once.
 - The checkpoint is heavier: it now writes the dirty pages before the fsync.
   The threshold (4 MiB of WAL) still bounds how many there are.
-- Write-back during eviction does I/O on the read path: `get` can return
+- Write-back during eviction does I/O on the read path: `read_page` can return
   `Io` because it wrote another page.
 - Corruption of the file is detected only on a miss (Q7).
 - At commit a page is briefly held three times: the operation map, the WAL

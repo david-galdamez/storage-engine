@@ -65,10 +65,11 @@ See [AGENTS.md](../../AGENTS.md) sections 3 and 4.
 | 1  | `BufferPool` type    | `pager/pool.rs`: arena, page table, CLOCK, `get`, `insert` with a write-back closure, `write_back_all`, `clear`, `stats`; unit and property tests against a model | Ch. 5 Page Replacement | Done |
 | 2  | Read cache           | `Pager.pool`, new read order, write-through commit refreshes frames, `set_pool_capacity`, `PoolBusy`, `btree_model` also with a 3-frame pool | Ch. 5 Caching Semantics | Done |
 | 3  | Write-back           | Commit installs dirty frames, checkpoint writes them back (failure poisons), `tests/pager_pool.rs` (file unchanged after commit, eviction, checkpoint copy, poisoned reopen); adapt tests that read the data file | Ch. 5 Steal and Force; Checkpoints; WAL | Done |
-| 4  | Stats and REPL       | `Pager::pool_stats()`, REPL `stats` command                                                                  | —                                              | In review |
-| 5  | Docs                 | ADR 0007 accepted, roadmap statuses, README, AGENTS.md section 9 row, inspect guide, known limits            | —                                              | Todo      |
+| 4  | Stats and REPL       | `Pager::pool_stats()`, REPL `stats` command                                                                  | —                                              | Done      |
+| 5  | Docs                 | ADR 0007 accepted, roadmap statuses, README, AGENTS.md section 9 row, inspect guide, known limits            | —                                              | Done      |
 
-One commit per step on `feat/buffer-pool`.
+One commit per step on `feat/buffer-pool`. Extra commit `153d509` (not a plan
+step) adds eviction to the crash model property test, after step 3.
 
 ## Known limits and follow-ups
 
@@ -83,12 +84,18 @@ One commit per step on `feat/buffer-pool`.
 - Eviction does I/O on the read path: `get` can return `Io` because it wrote
   another page.
 - A full scan floods CLOCK and evicts hot pages.
+- Commit installs every image of the operation, so one large write can evict
+  hot pages.
 - `Pager` is `!Sync` until Phase 9.
 - ADR 0005 amendment 1 and the per-call `page_buffer` allocations of the
   B+Tree stay until reads lend frame guards (Phase 9).
 - A checkpoint is heavier because it writes the dirty pages; the threshold
   still bounds how many there are.
-- The data file shows committed changes only after a checkpoint or exit, or
-  with capacity 0.
+- The data file shows committed changes only after a checkpoint, an eviction,
+  or a clean exit, or with capacity 0. The WAL holds them meanwhile.
+- The small-pool property test in `tests/crash_model.rs` is not vacuous only
+  because of the fixed-sequence test (`153d509`), which asserts that some
+  snapshot mixes evicted and epoch-base pages.
+- Torn pages on top of real snapshots are not covered by the crash tests.
 - With `SyncMode::Off` a write-back can reach the file before the WAL is
   durable. Test-only, as today.

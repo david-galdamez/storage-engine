@@ -65,7 +65,8 @@ pub struct Pager {
     /// One page of reusable memory for writing page 0, so updating the header
     /// does not allocate.
     scratch: Box<[u8]>,
-    /// The write-ahead log (ADR 0006). Empty in normal use until step 4.
+    /// The write-ahead log (ADR 0006). Holds the records since the last
+    /// checkpoint.
     wal: Wal,
     /// Whether fsyncs happen. `Full` unless [`Pager::set_sync_mode`] changed it.
     sync_mode: SyncMode,
