@@ -12,7 +12,7 @@ use storage_engine_rs::storage::pager::{
     error::PagerError,
     types::{PageId, PageSize},
 };
-use storage_engine_rs::storage::wal::log::SyncMode;
+use storage_engine_rs::storage::wal::log::{SyncMode, wal_path};
 
 const PS: usize = 512;
 
@@ -56,6 +56,7 @@ fn a_cached_page_is_served_without_touching_the_file() -> Result<()> {
     let (mut pager, path) = open_pager(dir.path())?;
     let id = new_page(&mut pager, 7)?;
     let before = read(&pager, id)?;
+    pager.checkpoint()?; // write-back: the file only has the page after this
     flip_byte(&path, id.offset(pager.page_size()) + 300)?;
     ensure!(read(&pager, id)? == before, "hit must not read the file");
     Ok(())
@@ -82,6 +83,7 @@ fn set_pool_capacity_empties_the_pool() -> Result<()> {
     let (mut pager, path) = open_pager(dir.path())?;
     let id = new_page(&mut pager, 7)?;
     read(&pager, id)?;
+    pager.checkpoint()?; // write-back: the file only has the page after this
     flip_byte(&path, id.offset(pager.page_size()) + 300)?;
     pager.set_pool_capacity(8)?;
     ensure!(read(&pager, id).is_err(), "pool must be empty after resize");
@@ -135,6 +137,66 @@ fn a_tiny_pool_keeps_every_page_correct() -> Result<()> {
         for (id, n) in &ids {
             ensure!(read(&pager, *id)?.get(100) == Some(n));
         }
+    }
+    Ok(())
+}
+
+/// Raw bytes of page `id` in the data file.
+fn file_page(path: &Path, id: PageId) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; PS];
+    std::fs::File::open(path)?
+        .read_exact_at(&mut buf, id.offset(PageSize::new(u32::try_from(PS)?)?))?;
+    Ok(buf)
+}
+
+#[test]
+fn commit_leaves_the_data_file_alone_until_write_back() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut pager, path) = open_pager(dir.path())?;
+    let id = pager.allocate_page()?;
+    let before = file_page(&path, id)?;
+    pager.write_page(id, &mut vec![7; PS])?;
+    ensure!(file_page(&path, id)? == before, "commit must not pwrite");
+    ensure!(
+        read(&pager, id)?.get(100) == Some(&7),
+        "reads see the commit"
+    );
+    pager.checkpoint()?;
+    ensure!(file_page(&path, id)? == read(&pager, id)?);
+    Ok(())
+}
+
+#[test]
+fn eviction_writes_the_dirty_page_back() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut pager, path) = open_pager(dir.path())?;
+    pager.set_pool_capacity(2)?;
+    let first = new_page(&mut pager, 1)?;
+    for fill in 2..8 {
+        new_page(&mut pager, fill)?;
+    }
+    ensure!(
+        file_page(&path, first)? == read(&pager, first)?,
+        "the evicted page must be in the file"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_copy_taken_right_after_a_checkpoint_is_complete() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut pager, path) = open_pager(dir.path())?;
+    let ids: Vec<PageId> = (1..=5u8)
+        .map(|fill| new_page(&mut pager, fill))
+        .collect::<Result<_>>()?;
+    pager.checkpoint()?;
+
+    let copy = dir.path().join("copy.db");
+    std::fs::copy(&path, &copy)?;
+    std::fs::copy(wal_path(&path), wal_path(&copy))?;
+    let reopened = Pager::open(&copy)?;
+    for id in ids {
+        ensure!(read(&reopened, id)? == read(&pager, id)?);
     }
     Ok(())
 }

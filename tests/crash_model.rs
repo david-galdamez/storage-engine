@@ -25,7 +25,9 @@
 //!
 //! An epoch runs from one checkpoint to the next. A commit appends the record,
 //! fsyncs the WAL, writes the images in ascending page id, and sets the file
-//! length. The database is fsynced only at a checkpoint (the tests run with
+//! length (with the write-back pool the images reach the file later, on
+//! eviction or at the checkpoint; the crash states below are the ones that
+//! leaves). The database is fsynced only at a checkpoint (the tests run with
 //! `SyncMode::Off` and a threshold of `u64::MAX`, which keeps the write order
 //! but not the fsyncs). So a crash inside epoch `e` leaves:
 //!
@@ -372,19 +374,23 @@ fn apply(pager: &mut Pager, trees: &mut Vec<BTree>, act: &Act) -> Result<Option<
     }
 }
 
-/// Reads both files while the pager is alive and stores the epoch.
+/// Reads the WAL while the pager is alive, checkpoints, then reads the
+/// database and stores the epoch. The pool is write-back, so the database only
+/// holds `D_n` once the checkpoint wrote the dirty frames back.
 fn close_epoch(
     run: &mut Run,
-    pager: &Pager,
+    pager: &mut Pager,
     trees: &[BTree],
     path: &Path,
     base: Vec<u8>,
     states: Vec<State>,
 ) -> Result<()> {
     run.saw_overflow |= verify_file(pager, trees)?.overflow_pages > 0;
+    let wal = fs::read(wal_path(path))?;
+    pager.checkpoint()?;
     run.epochs.push(Epoch {
         base,
-        wal: fs::read(wal_path(path))?,
+        wal,
         end_db: fs::read(path)?,
         states,
     });
@@ -414,13 +420,12 @@ fn run(acts: &[Act]) -> Result<Run> {
             if pager.wal().end() > header {
                 close_epoch(
                     &mut run,
-                    &pager,
+                    &mut pager,
                     &trees,
                     &path,
                     std::mem::take(&mut base),
                     std::mem::take(&mut states),
                 )?;
-                pager.checkpoint()?;
                 base = fs::read(&path)?;
                 states = vec![state(&pager, &trees, done)];
             }
@@ -435,7 +440,7 @@ fn run(acts: &[Act]) -> Result<Run> {
             states.push(state(&pager, &trees, done));
         }
     }
-    close_epoch(&mut run, &pager, &trees, &path, base, states)?;
+    close_epoch(&mut run, &mut pager, &trees, &path, base, states)?;
     Ok(run)
 }
 

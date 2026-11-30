@@ -53,6 +53,7 @@ fn failed_atomic_changes_nothing() -> Result<()> {
     pager.write_page(PageId::new(1), &mut page(1))?;
     pager.free_page(PageId::new(3))?;
 
+    pager.checkpoint()?; // write-back: put the committed pages in the file first
     let bytes = fs::read(&db)?;
     let first_page = read(&pager, 1)?;
     let (count, free, wal_end) = (
@@ -125,6 +126,7 @@ fn read_your_writes_and_files_untouched_until_commit() -> Result<()> {
         Ok(())
     })?;
 
+    pager.checkpoint()?; // write-back: commit alone leaves the file as it was
     ensure!(fs::read(&db)? != before);
     ensure!(read(&pager, 1)?.first() != Some(&0));
     Ok(())
