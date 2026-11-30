@@ -14,7 +14,8 @@
 //!   levels, read back after reopening the file;
 //! - corrupt chains built by hand (too short, too long, a cycle, a page of the
 //!   wrong type, a non-last page that is not full, a non-zero tail), reported
-//!   as `CorruptTree` or `Node` from `get` and from the free path of `put`;
+//!   as `CorruptTree` or `Node` from `get` and from the free path of `put`,
+//!   which changes nothing when it fails (file, WAL, page counts);
 //! - a property test against a `BTreeMap` model with small and large values.
 //!
 //! After every tree is built, `check_tree_pages` validates the tree and its
@@ -489,7 +490,7 @@ fn get_reads_a_hand_built_overflow_cell() -> anyhow::Result<()> {
 /// A tree with one key whose value takes 3 pages (2 full ones and `extra`
 /// bytes), on a fresh file: the chain is pages 2, 3 and 4.
 struct Chain3 {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     pager: Pager,
     tree: BTree,
 }
@@ -515,11 +516,7 @@ impl Chain3 {
             ValueRef::Inline(_) => bail!("expected an overflow cell"),
         };
         ensure!(first == PageId::new(2), "chain starts at {first}");
-        Ok(Self {
-            _dir: dir,
-            pager,
-            tree,
-        })
+        Ok(Self { dir, pager, tree })
     }
 
     /// Rewrites chain page `id` with `data_len` bytes and the link `next`.
@@ -530,14 +527,27 @@ impl Chain3 {
         Ok(())
     }
 
+    /// Snapshot of what a failed operation must leave alone: the database
+    /// file bytes, the WAL end, the page count and the free page count.
+    fn snapshot(&self) -> anyhow::Result<(Vec<u8>, u64, u32, u32)> {
+        Ok((
+            std::fs::read(self.dir.path().join("test.db"))?,
+            self.pager.wal().end(),
+            self.pager.page_count(),
+            self.pager.free_page_count(),
+        ))
+    }
+
     /// `get` and then `put` (which frees the old chain) must both fail with
-    /// `CorruptTree` at page `page` for `reason`.
+    /// `CorruptTree` at page `page` for `reason`. The failed `put` is
+    /// atomic: it changes nothing, so `get` fails the same way afterwards.
     fn expect_corrupt(&mut self, page: u32, reason: &str) -> anyhow::Result<()> {
         self.expect_corrupt_split(page, reason, page, reason)
     }
 
     /// Like `expect_corrupt`, with a different expected error for `put`: it
-    /// frees the pages it already walked, which can change what it finds.
+    /// frees the pages it already walked inside its operation, which can
+    /// change what it finds before the operation is rolled back.
     fn expect_corrupt_split(
         &mut self,
         page: u32,
@@ -553,11 +563,19 @@ impl Chain3 {
         ensure_corrupt(&err, page, reason).context("get")?;
         ensure!(out.is_empty(), "out should be empty after a failed read");
 
+        let before = self.snapshot()?;
         let err = match self.tree.put(&mut self.pager, KEY, b"small") {
             Ok(replaced) => bail!("put should fail, returned {replaced}"),
             Err(e) => e,
         };
-        ensure_corrupt(&err, put_page, put_reason).context("put")
+        ensure_corrupt(&err, put_page, put_reason).context("put")?;
+        ensure!(self.snapshot()? == before, "a failed put changed something");
+
+        let err = match self.tree.get(&self.pager, KEY, &mut out) {
+            Ok(found) => bail!("get should fail again, returned {found}"),
+            Err(e) => e,
+        };
+        ensure_corrupt(&err, page, reason).context("get after put")
     }
 }
 
@@ -570,6 +588,27 @@ fn ensure_corrupt(err: &BTreeError, page: u32, reason: &str) -> anyhow::Result<(
         }
         other => bail!("expected CorruptTree, got {other:?}"),
     }
+}
+
+#[test]
+fn failed_put_with_a_new_overflow_value_allocates_nothing() -> anyhow::Result<()> {
+    let mut c = Chain3::new()?;
+    // Page 3 becomes a leaf, so freeing the old chain fails after the new
+    // chain was written.
+    let mut buf = blank();
+    LeafNodeMut::init(&mut buf)?;
+    c.pager.write_page(PageId::new(3), &mut buf)?;
+
+    let before = c.snapshot()?;
+    let len = capacity()?.checked_mul(3).context("overflow")?;
+    match c.tree.put(&mut c.pager, KEY, &pattern(len, 5)) {
+        Err(BTreeError::CorruptTree { page, .. }) => {
+            ensure!(page == PageId::new(3), "page {page}");
+        }
+        other => bail!("expected CorruptTree, got {other:?}"),
+    }
+    ensure!(c.snapshot()? == before, "the failed put changed something");
+    Ok(())
 }
 
 #[test]
@@ -594,7 +633,7 @@ fn chain_that_is_a_cycle() -> anyhow::Result<()> {
     // 2 -> 3 -> 2: the third read has more data than the 100 bytes left.
     c.rewrite(3, Some(2), capacity()?)?;
     // `put` frees page 2 on its first step, so it meets the cycle as a free
-    // page instead.
+    // page instead (the operation is rolled back afterwards).
     c.expect_corrupt_split(
         2,
         "overflow chain is longer than the value length",

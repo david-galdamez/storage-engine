@@ -143,7 +143,8 @@ cargo test
 - Unit tests next to the code (`#[cfg(test)]`), integration tests in `tests/`.
 - Property-based tests (`proptest`) for encoders/decoders, page layouts, and
   B+Tree invariants.
-- Crash/recovery tests for the WAL once it exists.
+- Crash/recovery tests for the WAL (`tests/crash.rs`, `tests/crash_model.rs`)
+  with every change to the WAL, recovery or write order.
 - The CI pipeline in the git repository runs the same checks. A red CI is never
   merged.
 
@@ -197,7 +198,8 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | Free pages | LIFO linked free list through the free pages (ADR 0003) |
 | Compaction | Live cells copied to a scratch buffer, then rewritten in logical order (ADR 0004) |
 | B+Tree node format | Leaf/internal/overflow page types over the slotted layout, stable root page id, right leaf links only, whole values in overflow chains, file header v2 with `catalog_root` (ADR 0005) |
-| REPL storage | REPL data in a B+Tree file (`repl.db` by default), tree fixed at page 1 until the catalog (Phase 6); in-memory store removed |
+| WAL and recovery | Separate `<db>-wal` file, one record of full page images per operation (`Pager::atomic`; B+Tree `create`/`put`/`delete` are one operation each), redo only, no-steal/no-force, `lsn = base_lsn + WAL offset`, checkpoint past 4 MiB, on `sync()`, after recovery and on drop (ADR 0006, ADR 0005 amendment 5) |
+| REPL storage | REPL data in a B+Tree file (`repl.db` by default), tree fixed at page 1 until the catalog (Phase 6); in-memory store removed; writes are durable through the WAL (no checkpoint per write), `checkpoint` command, recovery reported on open, a `-wal` without its database is refused (`StaleWal`) |
 
 ## 10. Open decisions
 

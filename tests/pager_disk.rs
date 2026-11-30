@@ -361,6 +361,8 @@ fn open_rejects_truncated_file() -> anyhow::Result<()> {
     // Three pages of 512 bytes, then the last byte is lost.
     let (_dir, path) = temp_db()?;
     drop(create_with_pages(&path, 512, 2)?);
+    // Dropping the pager checkpointed, so the WAL is empty and recovery does
+    // not repair the length.
     set_file_len(&path, 1535)?;
     let err = open_err(&path)?;
     ensure!(
@@ -380,6 +382,8 @@ fn open_rejects_truncated_file() -> anyhow::Result<()> {
 fn open_rejects_file_with_extra_bytes() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     drop(create_with_pages(&path, 512, 2)?);
+    // Dropping the pager checkpointed, so the WAL is empty and recovery does
+    // not repair the length.
     set_file_len(&path, 1537)?;
     let err = open_err(&path)?;
     ensure!(

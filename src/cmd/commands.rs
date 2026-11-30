@@ -16,18 +16,18 @@ pub struct Cmd {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    Get {
-        key: String,
-    },
-    Set {
-        key: String,
-        value: String,
-    },
-    Delete {
-        key: String,
-    },
+    /// Print the value stored under a key
+    Get { key: String },
+    /// Store a value under a key
+    Set { key: String, value: String },
+    /// Remove a key
+    Delete { key: String },
+    /// Print every key and value in key order
     Scan,
     /// Check the B+Tree invariants and page accounting of the database file
     Verify,
+    /// Write every logged operation to the database file and empty the WAL
+    Checkpoint,
+    /// Quit the REPL
     Exit,
 }

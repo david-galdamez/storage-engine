@@ -8,10 +8,11 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 2 are done: an on-disk pager and a persistent B+Tree
-> behind a `StorageEngine` trait, tested through a REPL. Phase 3 (WAL and crash
-> recovery) is next. Until then, a crash during a write can corrupt the file.
-> Nothing here is production-ready. The project has no final name yet.
+> **Status:** Phases 0 to 3 are done: an on-disk pager, a persistent B+Tree
+> behind a `StorageEngine` trait, and a write-ahead log that makes every B+Tree
+> operation atomic and durable across crashes, tested through a REPL. Phase 4
+> (buffer pool) is next. Nothing here is production-ready. The project has no
+> final name yet.
 
 ---
 
@@ -84,8 +85,10 @@ Aggregations (`$match`, `$group`, `$sort`, `$project`, ...) are in scope.
                                                      └──────────────────────────┘
 ```
 
-Today only the pager and the B+Tree exist. Pages are read and written straight
-to the file (no buffer pool or WAL yet).
+Today the pager, the B+Tree and the WAL exist. There is no buffer pool yet:
+pages are read straight from the file, and the pages an operation changes stay
+in memory until its WAL record is durable, then they are written to the file
+(ADR 0006).
 
 The storage engine sits behind a `StorageEngine` trait, so other
 implementations (for example an LSM-Tree) can be tried later.
@@ -97,8 +100,8 @@ implementations (for example an LSM-Tree) can be tried later.
 | 0     | In-memory key-value store + REPL to test it (store removed in Phase 2)    | Done        |
 | 1     | Pager: on-disk file, fixed-size pages, slotted page layout                | Done        |
 | 2     | B+Tree key-value storage engine behind a `StorageEngine` trait            | Done        |
-| 3     | Write-ahead log (WAL) and crash recovery                                  | Next        |
-| 4     | Buffer pool / page cache                                                  | Planned     |
+| 3     | Write-ahead log (WAL) and crash recovery                                  | Done        |
+| 4     | Buffer pool / page cache                                                  | Next        |
 | 5     | Binary document format with in-place field access, UUID `_id`             | Planned     |
 | 6     | Databases, models (collections), catalog and per-model validation         | Planned     |
 | 7     | Query engine: JSON filters and projections                                | Planned     |
@@ -118,7 +121,8 @@ cargo run -- [path]   # starts the test REPL (default file: repl.db)
 ```
 
 REPL commands. Data is stored in a B+Tree file (`repl.db` by default, or the
-path given as argument) and persists between runs:
+path given as argument) plus its write-ahead log `<path>-wal`, and persists
+between runs:
 
 ```
 $ set <key> <value>
@@ -126,11 +130,20 @@ $ get <key>
 $ delete <key>
 $ scan
 $ verify
+$ checkpoint
 $ exit
 ```
 
 `verify` checks the tree invariants that can be read from the file and that
 each page of the file is in the tree or on the free list. It prints `OK height=.. entries=.. node_pages=.. overflow_pages=..`.
+
+Each `set` and `delete` is one atomic operation: when it prints `OK`, the change
+is durable in the WAL. `checkpoint` writes the logged operations into the
+database file and empties the WAL; it prints `OK wal_bytes=X->Y`. A clean `exit`
+checkpoints too. If the REPL is killed, the next start replays the WAL and
+prints `recovered N operations (M pages) from <path>-wal`. Keep the `-wal` file
+next to its database: deleting it loses the operations not yet checkpointed, and
+the REPL refuses a `-wal` file whose database is missing.
 
 The REPL exists only to check that data is stored correctly. It will be
 replaced by two binaries: a **server** and a **client**.
@@ -146,10 +159,11 @@ xxd -a target/pager-demo.db
 ```
 
 The default page size is 512 bytes. Add `--page-size 4096` to write the file
-with the engine's default page size (ADR 0001). `--force` deletes the file first
-if it already exists. The guide
-[Inspecting a pager file with `xxd`](docs/guides/inspect-pager-file.md) explains
-every byte of the file.
+with the engine's default page size (ADR 0001). `--force` deletes the file and
+its `-wal` file first if they already exist. The guide
+[Inspecting a pager file and its WAL with `xxd`](docs/guides/inspect-pager-file.md)
+explains every byte of the file. The same guide's WAL section shows the `-wal`
+file, its records, and what `checkpoint` and a `kill -9` do to it.
 
 ## Development
 

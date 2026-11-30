@@ -1,11 +1,13 @@
-# Inspecting a pager file with `xxd`
+# Inspecting a pager file and its WAL with `xxd`
 
-This guide walks through a real database file written by the pager and
-explains every byte that matters. The layouts come from
-[ADR 0003](../decisions/0003-pager-file-format.md); the compaction layout is
-explained further in [ADR 0004](../decisions/0004-compaction-scratch-buffer.md).
-The offsets below were checked against the code (`src/storage/pager/`), not only
-the ADR.
+This guide walks through a real database file written by the pager, and its
+write-ahead log, and explains every byte that matters. The layouts come from
+[ADR 0003](../decisions/0003-pager-file-format.md) and
+[ADR 0006](../decisions/0006-wal-and-recovery.md) (the WAL); the compaction
+layout is explained further in
+[ADR 0004](../decisions/0004-compaction-scratch-buffer.md). The offsets below
+were checked against the code (`src/storage/pager/`), not only the ADR, and the
+WAL offsets against `src/storage/wal/format.rs`.
 
 ## Run the example
 
@@ -14,8 +16,10 @@ cargo run --example pager_demo -- --force
 ```
 
 Options: `[PATH]` (default `target/pager-demo.db`), `--page-size N` (default
-512, a power of two from 512 to 65536) and `--force` (delete `PATH` first; the
-pager refuses to overwrite an existing file).
+512, a power of two from 512 to 65536) and `--force` (delete `PATH` and
+`PATH-wal` first; the pager refuses to overwrite an existing file). The demo
+also creates the WAL, `target/pager-demo.db-wal`; it is covered in
+[The WAL file](#the-wal-file-db-wal).
 
 The file has five 512-byte pages:
 
@@ -46,16 +50,16 @@ xxd -s 0x200 -l 512 target/pager-demo.db          # one page
 | Offset | Size | Field |
 |--------|------|-------|
 | 0      | 4    | checksum (u32) |
-| 4      | 1    | page type: 1 = file header, 2 = free, 3 = slotted |
+| 4      | 1    | page type: 1 = file header, 2 = free, 3 = slotted, 4 = B+Tree leaf, 5 = internal, 6 = overflow |
 | 5      | 3    | reserved, 0 |
-| 8      | 8    | page LSN (u64), reserved for the WAL, 0 for now |
+| 8      | 8    | page LSN (u64): LSN of the WAL operation that last wrote the page (ADR 0006); 0 = written without the WAL |
 
 The checksum is a CRC32 (IEEE) of bytes `[4, page_size)`: everything in the page
 **except** the checksum field itself. The pager stamps it on every write and
-checks it on every read. For page 0 below, the bytes `7b ac 64 19` are the
-little-endian u32 `0x1964ac7b`, and the CRC32 of the other 508 bytes of page 0
-is exactly that value. (The checksum of page 0 changed when the header moved to
-format version 2.)
+checks it on every read. For page 0 below, the bytes `88 0a 43 32` are the
+little-endian u32 `0x32430a88`, and the CRC32 of the other 508 bytes of page 0
+is exactly that value. (The checksum of every page changes whenever its page LSN changes, because the
+LSN is inside the checksummed bytes.)
 
 ## Page 0: the file header (offset `0x000`)
 
@@ -65,7 +69,7 @@ and moves the reserved bytes to offset 48. See
 version 2").
 
 ```
-00000000: 7bac 6419 0100 0000 0000 0000 0000 0000  {.d.............
+00000000: 880a 4332 0100 0000 e810 0000 0000 0000  ..C2............
 00000010: 5354 454e 4744 4200 0200 0000 0002 0000  STENGDB.........
 00000020: 0500 0000 0400 0000 0200 0000 0000 0000  ................
 00000030: 0000 0000 0000 0000 0000 0000 0000 0000  ................
@@ -74,10 +78,10 @@ version 2").
 
 | Bytes (hex)               | Offset | Field |
 |---------------------------|--------|-------|
-| `7b ac 64 19`             | 0      | checksum = `0x1964ac7b` |
+| `88 0a 43 32`             | 0      | checksum = `0x32430a88` |
 | `01`                      | 4      | page type 1 = file header |
 | `00 00 00`                | 5      | reserved |
-| `00 00 00 00 00 00 00 00` | 8      | page LSN = 0 |
+| `e8 10 00 00 00 00 00 00` | 8      | page LSN = `0x10e8` = 4328 (the last operation that wrote page 0, `free_page(4)`) |
 | `53 54 45 4e 47 44 42 00` | 16     | magic `STENGDB\0` |
 | `02 00`                   | 24     | format version = 2 |
 | `00 00`                   | 26     | reserved |
@@ -96,7 +100,7 @@ the page, so the physical order is the reverse of the insert order, while the
 slot directory keeps the logical (sorted) order.
 
 ```
-00000200: 21d6 3d30 0300 0000 0000 0000 0000 0000  !.=0............
+00000200: 5b13 b429 0300 0000 3c02 0000 0000 0000  [..)....<.......
 00000210: 0200 0600 ef01 0000 0000 0000 0000 0000  ................
 00000220: f501 0500 ef01 0600 0000 0000 0000 0000  ................
 00000230: 0000 0000 0000 0000 0000 0000 0000 0000  ................
@@ -110,8 +114,9 @@ offset).
 
 | Bytes (hex)     | Offset | Field |
 |-----------------|--------|-------|
-| `21 d6 3d 30`   | 0      | checksum |
+| `5b 13 b4 29`   | 0      | checksum = `0x29b4135b` |
 | `03`            | 4      | page type 3 = slotted |
+| `3c 02 00 00 00 00 00 00` | 8 | page LSN = `0x23c` = 572 (the `write_page(1)` operation) |
 | `02 00`         | 16     | cell count = 2 |
 | `06 00`         | 18     | fragmented bytes = 6 (the dead `cherry`) |
 | `ef 01 00 00`   | 20     | free_end = `0x1ef` = 495, where the cell area starts (u32) |
@@ -134,7 +139,7 @@ Same steps, then `compact()`. Live cells are rewritten in logical order from low
 to high addresses, ending at the end of the page.
 
 ```
-00000400: 6dde 0206 0300 0000 0000 0000 0000 0000  m...............
+00000400: d265 f8b2 0300 0000 7406 0000 0000 0000  .e......t.......
 00000410: 0200 0000 f501 0000 0000 0000 0000 0000  ................
 00000420: f501 0500 fa01 0600 0000 0000 0000 0000  ................
 00000430: 0000 0000 0000 0000 0000 0000 0000 0000  ................
@@ -144,7 +149,8 @@ to high addresses, ending at the end of the page.
 
 | Bytes (hex)     | Offset | Field |
 |-----------------|--------|-------|
-| `6d de 02 06`   | 0      | checksum |
+| `d2 65 f8 b2`   | 0      | checksum = `0xb2f865d2` |
+| `74 06 00 00 00 00 00 00` | 8 | page LSN = `0x674` = 1652 (the `write_page(2)` operation) |
 | `02 00`         | 16     | cell count = 2 |
 | `00 00`         | 18     | fragmented bytes = 0 |
 | `f5 01 00 00`   | 20     | free_end = 501 |
@@ -157,23 +163,270 @@ to 501, and the hole is gone. Slot order and cell contents did not change.
 ## Pages 3 and 4: free pages (offsets `0x600` and `0x800`)
 
 ```
-00000600: 57e2 d25b 0200 0000 0000 0000 0000 0000  W..[............
+00000600: 8936 39b4 0200 0000 c80c 0000 0000 0000  .69.............
 00000610: 0000 0000 0000 0000 0000 0000 0000 0000  ................
 *
-00000800: 4192 4011 0200 0000 0000 0000 0000 0000  A.@.............
+00000800: b234 673a 0200 0000 e810 0000 0000 0000  .4g:............
 00000810: 0300 0000 0000 0000 0000 0000 0000 0000  ................
 ```
 
 | Bytes (hex)   | Offset | Field |
 |---------------|--------|-------|
-| checksum      | 0      | `57 e2 d2 5b` (page 3), `41 92 40 11` (page 4) |
+| checksum      | 0      | `89 36 39 b4` = `0xb4393689` (page 3), `b2 34 67 3a` = `0x3a6734b2` (page 4) |
 | `02`          | 4      | page type 2 = free |
+| page LSN      | 8      | `c8 0c 00 00 00 00 00 00` = `0xcc8` = 3272 (page 3, `free_page(3)`); `e8 10 00 00 00 00 00 00` = `0x10e8` = 4328 (page 4, `free_page(4)`) |
 | `00 00 00 00` | 16     | `next_free`: page 3 -> 0 (end of list) |
 | `03 00 00 00` | 16     | `next_free`: page 4 -> 3 |
 | zeros         | 20-511 | unused |
 
 The chain starts at the file header (offset 36, head = 4): page 4 -> page 3 ->
 none. A `next_free` of 0 means "none", because page 0 is never free.
+
+## The WAL file (`<db>-wal`)
+
+Every database has a second file, `<db>-wal`, the write-ahead log
+([ADR 0006](../decisions/0006-wal-and-recovery.md)). Each operation that changes
+the database (an `allocate_page`, a `write_page`, a B+Tree `put`...) is first
+appended to the WAL as **one record holding full images of every page it
+changed**. Only after the record is durable are the pages written to the
+database file. After a crash, recovery replays the valid records ("redo only").
+
+### The demo's WAL: a bare header
+
+`pager_demo` ends with a checkpoint, which writes the logged pages into the
+database file and empties the WAL. What is left is only the 32-byte header:
+
+```
+00000000: 5354 454e 4757 414c 0100 0000 0002 0000  STENGWAL........
+00000010: 0815 0000 0000 0000 0000 0000 52e7 b3f3  ............R...
+```
+
+```bash
+xxd target/pager-demo.db-wal
+```
+
+| Bytes (hex)               | Offset | Field |
+|---------------------------|--------|-------|
+| `53 54 45 4e 47 57 41 4c` | 0      | magic `STENGWAL` |
+| `01 00`                   | 8      | version = 1 |
+| `00 00`                   | 10     | reserved |
+| `00 02 00 00`             | 12     | page size = `0x200` = 512 (must equal the database's) |
+| `08 15 00 00 00 00 00 00` | 16     | `base_lsn` = `0x1508` = 5384: the LSN of byte 0 of this WAL |
+| `00 00 00 00`             | 24     | reserved |
+| `52 e7 b3 f3`             | 28     | CRC32 of bytes `[0, 28)` = `0xf3b3e752` |
+
+The **LSN** (log sequence number) of a record is `base_lsn + its offset in the
+WAL`, so it never goes below 32 (the header size), and 0 is reserved for pages
+written without the WAL. A checkpoint empties the file but sets
+`base_lsn` to the old `base_lsn` plus the old length, so LSNs only increase.
+
+`base_lsn` = 5384 explains the page LSNs seen above. The demo ran these
+operations, each its own record (sizes are `24 + n * (4 + 512)`; `{..}` are the
+pages in the record):
+
+| Operation       | Pages in record | Record size | LSN (= WAL offset, the demo's WAL started at `base_lsn` 0) |
+|-----------------|-----------------|-------------|---------------------------|
+| `allocate_page` (page 1) | {0}    | 540         | 32                        |
+| `write_page(1)` | {1}             | 540         | 572 (`0x23c`, page 1's LSN) |
+| `allocate_page` (page 2) | {0}    | 540         | 1112                      |
+| `write_page(2)` | {2}             | 540         | 1652 (`0x674`, page 2's LSN) |
+| `allocate_page` (page 3) | {0}    | 540         | 2192                      |
+| `allocate_page` (page 4) | {0}    | 540         | 2732                      |
+| `free_page(3)`  | {0, 3}          | 1056        | 3272 (`0xcc8`, page 3's LSN) |
+| `free_page(4)`  | {0, 4}          | 1056        | 4328 (`0x10e8`, LSN of pages 0 and 4) |
+| (end of records)|                 |             | 5384 = `base_lsn` after the checkpoint |
+
+The last record ends at 4328 + 1056 = 5384, and the checkpoint set `base_lsn`
+to that value.
+
+### Record layout
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0      | 4    | CRC32 of bytes `[4, total_len)` |
+| 4      | 4    | `total_len` = `24 + n * (4 + page_size)` |
+| 8      | 8    | `lsn` = `base_lsn` + offset of the record |
+| 16     | 1    | `kind` = 1 (page images) |
+| 17     | 3    | reserved |
+| 20     | 4    | `n`, the number of images, at least 1 |
+| 24     | n * (4 + page_size) | pairs of (`page_id` u32, image of `page_size` bytes) |
+
+Recovery reads records from offset 32 and accepts a record only if all of these
+hold, checked in this order:
+
+1. `n` is not 0, and `total_len` equals `24 + n * (4 + page_size)`.
+2. The whole record fits in the file.
+3. `lsn` equals `base_lsn` + the record's offset.
+4. The CRC32 matches.
+5. `kind` is 1.
+6. Every image has a valid page checksum, and its page LSN equals the record's `lsn`.
+
+The first record that fails any check **ends the log**: it and everything after
+it are ignored. There is no separate commit record. The CRC makes the record
+atomic: a record is either whole and valid, or the operation never happened.
+
+### Watching records with the REPL
+
+The demo has no records left, so use the REPL (4096-byte pages). Terminal 1:
+
+```bash
+cargo build
+rm -f target/wal-demo.db target/wal-demo.db-wal
+./target/debug/storage-engine-rs target/wal-demo.db
+```
+
+```
+$ set a 1
+OK
+$ set b 2
+OK
+```
+
+Terminal 2, while the REPL is still running:
+
+```bash
+ls -l target/wal-demo.db-wal
+xxd -l 32 target/wal-demo.db-wal
+```
+
+```
+-rw-r--r-- 1 ... 8280 ... target/wal-demo.db-wal
+00000000: 5354 454e 4757 414c 0100 0000 0010 0000  STENGWAL........
+00000010: 4020 0000 0000 0000 0000 0000 dcef 0570  @ .............p
+```
+
+The page size at offset 12 is `00 10 00 00` = 4096. `base_lsn` is
+`40 20 00 00 ...` = `0x2040` = 8256, not 0: when the REPL created the database,
+`BTree::create` wrote a record, and the REPL then checkpointed it (it calls
+`sync()` once after creating the tree). The WAL is 8280 bytes: 32 + two records
+of 4124.
+
+```bash
+xxd -s 32 -l 32 target/wal-demo.db-wal      # record 1 (set a 1)
+xxd -s 4156 -l 32 target/wal-demo.db-wal    # record 2 (set b 2)
+```
+
+```
+00000020: 2603 a375 1c10 0000 6020 0000 0000 0000  &..u....` ......
+00000030: 0100 0000 0100 0000 0100 0000 d501 d6d9  ................
+0000103c: 4d9a f533 1c10 0000 7c30 0000 0000 0000  M..3....|0......
+0000104c: 0100 0000 0100 0000 0100 0000 388b 8499  ............8...
+```
+
+Record 1, at WAL offset 32 (the offsets in the first column are file offsets of
+the dump, so the record fields are relative to `0x20`):
+
+| Bytes (hex)     | Record offset | Field |
+|-----------------|---------------|-------|
+| `26 03 a3 75`   | 0             | CRC32 of the rest of the record = `0x75a30326` |
+| `1c 10 00 00`   | 4             | `total_len` = `0x101c` = 4124 = 24 + 1 * (4 + 4096) |
+| `60 20 00 00 00 00 00 00` | 8   | `lsn` = `0x2060` = 8288 = `base_lsn` 8256 + 32 |
+| `01`            | 16            | kind = page images |
+| `00 00 00`      | 17            | reserved |
+| `01 00 00 00`   | 20            | n = 1 image |
+| `01 00 00 00`   | 24            | page id = 1: the B+Tree root, the only page `set a 1` changed |
+| `d5 01 d6 d9 ...` | 28          | the image: the first 4 bytes are page 1's checksum |
+
+Record 2 starts at 32 + 4124 = 4156 (`0x103c`) and its LSN is `0x307c` =
+12412 = 8256 + 4156. It holds a new image of page 1 again (the leaf now has two
+entries).
+
+The database file is **not** forced to follow (no-force). Page 1 of
+`target/wal-demo.db` already has record 2's LSN in its page header:
+
+```bash
+xxd -s 0x1000 -l 16 target/wal-demo.db
+```
+
+```
+00001000: 388b 8499 0400 0000 7c30 0000 0000 0000  8.......|0......
+```
+
+Its page LSN is `7c 30 ...` = `0x307c`, the LSN of record 2, and its checksum
+`38 8b 84 99` is the same value found as the first four bytes of the image after
+the page id in the dump of record 2 above (`388b 8499`). The pages are written
+to the file after the commit, but the file is not fsynced until the next
+checkpoint: if the machine lost power now, recovery would replay the two records
+from the WAL.
+
+To capture this yourself, the REPL must stay alive while you run `xxd` in the
+second terminal, as above; `exit` checkpoints and empties the WAL.
+
+### Checkpoint
+
+```
+$ checkpoint
+OK wal_bytes=8280->32
+```
+
+`checkpoint` fsyncs the database file, then writes a new WAL header and
+truncates the file to 32 bytes. The records are gone, but nothing is lost: the
+pages are in the database file.
+
+```bash
+xxd target/wal-demo.db-wal
+```
+
+```
+00000000: 5354 454e 4757 414c 0100 0000 0010 0000  STENGWAL........
+00000010: 9840 0000 0000 0000 0000 0000 f63a 617a  .@...........:az
+```
+
+`base_lsn` is now `98 40 ...` = `0x4098` = 16536 = 8256 + 8280 (the old base plus
+the old length). If a crash happens after the new header is written but before
+the file is truncated, the old records are still there. They do not replay:
+their LSNs are `old_base + offset`, but recovery expects `new_base + offset`, and
+`old_base + offset < new_base + offset`, so the first record fails the LSN check
+and ends the log.
+
+### Crash and recovery with `kill -9`
+
+With the REPL running on a database that has just been checkpointed (WAL of 32
+bytes), write one more key:
+
+```
+$ set c 3
+OK
+```
+
+The WAL is now 4156 bytes: 32 + one record of 4124. From another terminal,
+kill the REPL without letting it exit:
+
+```bash
+pgrep -af '^./target/debug/storage-engine-rs'    # find the process id
+kill -9 <pid>
+ls -l target/wal-demo.db-wal                     # still 4156 bytes
+```
+
+(`pkill -x` does not work here: it matches names truncated to 15 characters,
+and `storage-engine-rs` has 17. Do not use `pkill -f` with a pattern that also
+appears in your own command line. If you started the REPL with `cargo run`,
+killing `cargo` may not kill the child process.)
+
+Start the REPL again:
+
+```
+$ ./target/debug/storage-engine-rs target/wal-demo.db
+recovered 1 operation (1 page) from target/wal-demo.db-wal
+$ get c
+3
+```
+
+Recovery found one valid record, wrote its page into the database file, and
+reset the WAL. `xxd -l 32 target/wal-demo.db-wal` now shows
+`base_lsn` = `d4 50 ...` = `0x50d4` = 20692 = 16536 + 4156. A clean `exit`
+checkpoints too, so the next start prints no message.
+
+`kill -9` only tests a **process** crash: the operating system still holds the
+pages the process wrote and flushes them to disk afterwards. Real power-loss
+states (pages that never reached the disk, torn pages) are simulated by
+`tests/crash.rs` and `tests/crash_model.rs`.
+
+Delete the demo files when you are done:
+
+```bash
+rm -f target/wal-demo.db target/wal-demo.db-wal
+```
 
 ## Other page sizes
 
@@ -185,6 +438,8 @@ only the numbers that depend on the size:
 - `free_end` of an empty slotted page is 4096, and the cells sit at the end of
   the page: here page 1 has `free_end` = 4079 (`ef 0f`) and `apple` at 4085.
 - The checksum covers `[4, 4096)`, so every checksum differs.
+- The WAL header stores the page size (`00 10 00 00` at offset 12), and each
+  record's `total_len` is `24 + n * (4 + 4096)`: 4124 bytes for one image.
 - The common header, file header and slotted header offsets are the same.
 
 Sizes 1024 and 65536 also work. At 65536 an empty page has `free_end` = 65536,

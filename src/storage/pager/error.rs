@@ -1,6 +1,9 @@
 //! Typed errors for the pager.
 
-use crate::storage::pager::{page::PageType, types::PageId};
+use crate::storage::{
+    pager::{page::PageType, types::PageId},
+    wal::error::WalError,
+};
 
 /// Errors from encoding, decoding, and validating page contents in memory (no I/O).
 #[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
@@ -88,6 +91,9 @@ pub enum PagerError {
     /// An operating-system I/O error.
     #[error("Io error: {0}")]
     Io(#[from] std::io::Error),
+    /// The write-ahead log failed: corrupt header, page size mismatch, or I/O.
+    #[error("WAL error: {0}")]
+    Wal(#[from] WalError),
     /// A page or header could not be decoded or encoded.
     #[error("Format error: {0}")]
     Format(#[from] PageError),
@@ -138,4 +144,22 @@ pub enum PagerError {
     /// `reason` names the check that failed.
     #[error("Free list with page_id : {page} is corrupted: {reason}")]
     FreelistCorrupted { page: PageId, reason: &'static str },
+
+    /// A commit failed at or after the WAL fsync, so the state of the files is
+    /// unknown (ADR 0006, D5). Every call fails until the file is reopened,
+    /// which runs recovery.
+    #[error("Pager is poisoned by a failed commit; reopen the database")]
+    Poisoned,
+
+    /// A write was attempted outside an operation. Internal invariant: the
+    /// public writers always run inside [`Pager::atomic`](crate::storage::pager::disk::Pager::atomic).
+    #[error("No active operation")]
+    NoActiveOperation,
+
+    /// A checkpoint was requested while an atomic operation is open. The
+    /// operation's pages are not in the WAL yet, so the WAL cannot be reset.
+    /// Reachable through the `&mut Pager` handed to the closure of
+    /// [`Pager::atomic`](crate::storage::pager::disk::Pager::atomic).
+    #[error("Cannot checkpoint inside an atomic operation")]
+    OperationInProgress,
 }

@@ -1,6 +1,6 @@
 use std::io::{BufRead, Write};
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
@@ -12,6 +12,7 @@ use storage_engine_rs::storage::{
         error::PagerError,
         types::PageId,
     },
+    wal::{log::wal_path, recovery::RecoveryReport},
 };
 
 use crate::cmd::commands;
@@ -31,6 +32,8 @@ pub enum ReplError {
     Engine(#[from] BTreeError),
     #[error("Not a REPL database: the tree root is not page 1")]
     NotAReplDatabase,
+    #[error("found {wal} without {db}: remove it to start a new database", wal = .wal.display(), db = .db.display())]
+    StaleWal { db: PathBuf, wal: PathBuf },
 }
 
 type ReplResult<T> = Result<T, ReplError>;
@@ -49,6 +52,13 @@ fn open_or_create(path: &Path) -> ReplResult<(BTreeEngine, BTree)> {
             Ok((engine, tree))
         }
         Err(PagerError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            let wal = wal_path(path);
+            if wal.exists() {
+                return Err(ReplError::StaleWal {
+                    db: path.to_path_buf(),
+                    wal,
+                });
+            }
             let mut pager = Pager::create(path, PagerOptions::default())?;
             let tree = BTree::create(&mut pager)?;
             if tree.root() != REPL_ROOT {
@@ -61,6 +71,22 @@ fn open_or_create(path: &Path) -> ReplResult<(BTreeEngine, BTree)> {
     }
 }
 
+/// Line printed on open when recovery replayed WAL records; `None` when it replayed nothing.
+fn recovery_message(report: RecoveryReport, wal: &Path) -> Option<String> {
+    if report.records == 0 {
+        return None;
+    }
+    let plural = |n: u64| if n == 1 { "" } else { "s" };
+    Some(format!(
+        "recovered {} operation{} ({} page{}) from {}",
+        report.records,
+        plural(report.records),
+        report.pages,
+        plural(report.pages),
+        wal.display()
+    ))
+}
+
 /// Opens or creates the database at `path` and runs the REPL until `exit`
 /// or the end of input.
 ///
@@ -70,6 +96,9 @@ fn open_or_create(path: &Path) -> ReplResult<(BTreeEngine, BTree)> {
 /// stdout fails. Errors of a single command are printed and the REPL goes on.
 pub fn run(path: &Path) -> ReplResult<()> {
     let (mut engine, tree) = open_or_create(path)?;
+    if let Some(message) = recovery_message(engine.pager().recovery_report(), &wal_path(path)) {
+        writeln!(std::io::stdout(), "{message}")?;
+    }
     while let Some(line) = read_line()? {
         let line = line.trim();
 
@@ -102,12 +131,10 @@ fn response(
     match cli.command {
         commands::Command::Set { key, value } => {
             engine.put(tree, key.as_bytes(), value.as_bytes())?;
-            engine.sync()?;
             writeln!(out, "OK")?;
         }
         commands::Command::Delete { key } => {
             let message = if engine.delete(tree, key.as_bytes())? {
-                engine.sync()?;
                 "(deleted)"
             } else {
                 "(not found)"
@@ -142,6 +169,12 @@ fn response(
                 "OK height={} entries={} node_pages={} overflow_pages={}",
                 stats.height, stats.entries, stats.node_pages, stats.overflow_pages
             )?;
+        }
+        commands::Command::Checkpoint => {
+            let before = engine.pager().wal().end();
+            engine.pager_mut().checkpoint()?;
+            let after = engine.pager().wal().end();
+            writeln!(out, "OK wal_bytes={before}->{after}")?;
         }
         commands::Command::Exit => {
             return Ok(true);
@@ -327,6 +360,100 @@ mod tests {
             ),
             &true,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn set_does_not_checkpoint() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        run_line("set a 1", &mut engine, tree)?;
+        check_eq(&(engine.pager().wal().end() > 32), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_empties_wal() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        run_line("set a 1", &mut engine, tree)?;
+        let before = engine.pager().wal().end();
+        check_eq(
+            &run_line("checkpoint", &mut engine, tree)?.1,
+            &format!("OK wal_bytes={before}->32\n"),
+        )?;
+        check_eq(&engine.pager().wal().end(), &32)?;
+        check_eq(&run_line("get a", &mut engine, tree)?.1, &"1\n")?;
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_on_empty_wal_is_noop() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        check_eq(
+            &run_line("checkpoint", &mut engine, tree)?.1,
+            &"OK wal_bytes=32->32\n",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_recovers_uncheckpointed_ops() -> ReplResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.db");
+        let (mut engine, tree) = open_or_create(&path)?;
+        run_line("set a 1", &mut engine, tree)?;
+        run_line("set b 2", &mut engine, tree)?;
+        let copy_dir = tempfile::tempdir()?;
+        let copy = copy_dir.path().join("c.db");
+        std::fs::copy(&path, &copy)?;
+        std::fs::copy(wal_path(&path), wal_path(&copy))?;
+        drop(engine);
+
+        let (mut engine, tree) = open_or_create(&copy)?;
+        check_eq(&engine.pager().recovery_report().records, &2)?;
+        check_eq(&run_line("get b", &mut engine, tree)?.1, &"2\n")?;
+        check_eq(
+            &run_line("verify", &mut engine, tree)?.1.starts_with("OK"),
+            &true,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_message_wording() -> ReplResult<()> {
+        let wal = Path::new("x.db-wal");
+        check_eq(&recovery_message(RecoveryReport::default(), wal), &None)?;
+        check_eq(
+            &recovery_message(
+                RecoveryReport {
+                    records: 1,
+                    pages: 1,
+                },
+                wal,
+            ),
+            &Some(String::from("recovered 1 operation (1 page) from x.db-wal")),
+        )?;
+        check_eq(
+            &recovery_message(
+                RecoveryReport {
+                    records: 3,
+                    pages: 5,
+                },
+                wal,
+            ),
+            &Some(String::from(
+                "recovered 3 operations (5 pages) from x.db-wal",
+            )),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn stale_wal_without_db_is_reported() -> ReplResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.db");
+        std::fs::write(wal_path(&path), b"junk")?;
+        let result = open_or_create(&path);
+        check_eq(&matches!(result, Err(ReplError::StaleWal { .. })), &true)?;
         Ok(())
     }
 }

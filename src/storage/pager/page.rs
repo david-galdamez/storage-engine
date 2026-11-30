@@ -7,7 +7,7 @@
 //! | 0      | 4    | checksum: u32, CRC32 of `[4, len)`      |
 //! | 4      | 1    | page type: u8                           |
 //! | 5      | 3    | reserved                                |
-//! | 8      | 8    | page LSN: u64 (0 until the WAL exists)  |
+//! | 8      | 8    | page LSN: u64, last WAL op (ADR 0006)   |
 //!
 //! All integers are little-endian. The functions here are pure (no I/O) and
 //! take the whole page as a slice. The checksum covers `[4, buffer.len())`.

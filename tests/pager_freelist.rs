@@ -112,7 +112,9 @@ fn file_offset(id: u32, offset: usize) -> anyhow::Result<u64> {
 }
 
 /// Overwrites bytes of the file at `path`, starting at `offset`, without the
-/// pager. Used to simulate corruption.
+/// pager. Used to simulate corruption. The caller must have dropped or synced
+/// the pager first, so the WAL is empty and recovery cannot repair the
+/// tampering.
 fn patch(path: &Path, offset: u64, bytes: &[u8]) -> anyhow::Result<()> {
     use std::os::unix::fs::FileExt;
     let file = OpenOptions::new().write(true).open(path)?;

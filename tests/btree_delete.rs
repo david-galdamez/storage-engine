@@ -581,7 +581,7 @@ fn refilling_an_emptied_leaf_until_it_splits() -> anyhow::Result<()> {
 // ---------------------------------------------------------- corrupt chain
 
 #[test]
-fn a_corrupt_chain_fails_the_delete_after_the_key_is_gone() -> anyhow::Result<()> {
+fn a_corrupt_chain_fails_the_delete_and_changes_nothing() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = new_pager(&path)?;
     let tree = BTree::create(&mut pager)?;
@@ -596,6 +596,13 @@ fn a_corrupt_chain_fails_the_delete_after_the_key_is_gone() -> anyhow::Result<()
     LeafNodeMut::init(&mut buf)?;
     pager.write_page(PageId::new(3), &mut buf)?;
 
+    let bytes = std::fs::read(&path)?;
+    let (wal_end, count, free) = (
+        pager.wal().end(),
+        pager.page_count(),
+        pager.free_page_count(),
+    );
+
     match tree.delete(&mut pager, KEY) {
         Err(BTreeError::CorruptTree { page, .. }) => {
             ensure!(page == PageId::new(3), "page {page}");
@@ -603,9 +610,21 @@ fn a_corrupt_chain_fails_the_delete_after_the_key_is_gone() -> anyhow::Result<()
         other => bail!("expected CorruptTree, got {other:?}"),
     }
 
-    ensure_missing(get(tree, &pager, KEY)?.as_deref(), "deleted key")?;
-    ensure!(check_tree(&pager, tree)?.is_empty(), "entries left");
-    ensure!(pager.free_page_count() == 1, "page 2 should be freed");
+    ensure!(std::fs::read(&path)? == bytes, "file changed");
+    ensure!(pager.wal().end() == wal_end, "WAL grew");
+    ensure!(pager.page_count() == count, "page count changed");
+    ensure!(pager.free_page_count() == free, "free list changed");
+    ensure!(pager.free_page_count() == 0, "no page should be freed");
+    // The key is still there: reading it hits the same corrupt chain.
+    match get(tree, &pager, KEY) {
+        Err(error) => match error.downcast_ref::<BTreeError>() {
+            Some(BTreeError::CorruptTree { page, .. }) => {
+                ensure!(*page == PageId::new(3), "page {page}");
+            }
+            _ => bail!("expected CorruptTree, got {error:?}"),
+        },
+        Ok(value) => bail!("expected CorruptTree, got {value:?}"),
+    }
     Ok(())
 }
 

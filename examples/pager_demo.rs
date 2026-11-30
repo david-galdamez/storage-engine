@@ -7,7 +7,7 @@
 //! ```
 //!
 //! `PATH` defaults to `target/pager-demo.db`. The pager refuses to overwrite
-//! an existing file, so pass `--force` to delete `PATH` first.
+//! an existing file, so pass `--force` to delete `PATH` and `PATH-wal` first.
 //!
 //! The file has five pages:
 //!
@@ -29,6 +29,7 @@ use storage_engine_rs::storage::pager::disk::{Pager, PagerOptions};
 use storage_engine_rs::storage::pager::page::{PageType, page_type};
 use storage_engine_rs::storage::pager::slotted::{SlottedPage, SlottedPageMut};
 use storage_engine_rs::storage::pager::types::{PageId, PageSize};
+use storage_engine_rs::storage::wal::log::wal_path;
 
 /// Words inserted in this order, each at its sorted position.
 const WORDS: [&str; 3] = ["cherry", "apple", "banana"];
@@ -45,7 +46,7 @@ struct Args {
     /// Page size in bytes: a power of two from 512 to 65536.
     #[arg(long, default_value_t = 512)]
     page_size: u32,
-    /// Delete PATH first if it already exists.
+    /// Delete PATH and its -wal file first if they exist.
     #[arg(long)]
     force: bool,
 }
@@ -54,15 +55,20 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let page_size = PageSize::new(args.page_size).context("invalid --page-size")?;
 
-    if args.path.exists() {
+    let wal = wal_path(&args.path);
+    if args.path.exists() || wal.exists() {
         if !args.force {
             bail!(
-                "{} already exists; pass --force to delete it first",
-                args.path.display()
+                "{} or {} already exists; pass --force to delete it first",
+                args.path.display(),
+                wal.display()
             );
         }
-        fs::remove_file(&args.path)
-            .with_context(|| format!("cannot delete {}", args.path.display()))?;
+        for p in [&args.path, &wal] {
+            if p.exists() {
+                fs::remove_file(p).with_context(|| format!("cannot delete {}", p.display()))?;
+            }
+        }
     }
 
     write_demo(&args.path, page_size)?;
