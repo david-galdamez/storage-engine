@@ -496,6 +496,7 @@ fn allocate_reports_a_head_with_a_bad_checksum() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 3)?;
     pager.free_page(PageId::new(3))?;
+    pager.set_pool_capacity(0)?; // the file is edited under a live pager
     patch(&path, file_offset(3, 100)?, &[0xFF])?;
     let before = fs::read(&path)?;
 
@@ -520,6 +521,7 @@ fn allocate_rejects_a_next_page_past_the_end() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 3)?;
     free_all(&mut pager, &[2, 3])?;
+    pager.set_pool_capacity(0)?; // the file is edited under a live pager
     set_u32_and_restamp(&path, 3, OFF_NEXT_FREE, 99)?;
     let before = fs::read(&path)?;
 
@@ -651,6 +653,7 @@ fn verify_reports_a_page_with_a_bad_checksum() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 4)?;
     free_all(&mut pager, &[2, 3, 4])?;
+    pager.set_pool_capacity(0)?; // the file is edited under a live pager
     patch(&path, file_offset(3, 100)?, &[0xFF])?;
 
     let err = verify_err(&pager)?;

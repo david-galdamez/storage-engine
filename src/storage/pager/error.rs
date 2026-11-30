@@ -151,6 +151,11 @@ pub enum PagerError {
     #[error("Pager is poisoned by a failed commit; reopen the database")]
     Poisoned,
 
+    /// The buffer pool was already borrowed when a pager call needed it.
+    /// Internal invariant: it needs re-entrancy, which the pager never does.
+    #[error("buffer pool is busy")]
+    PoolBusy,
+
     /// A write was attempted outside an operation. Internal invariant: the
     /// public writers always run inside [`Pager::atomic`](crate::storage::pager::disk::Pager::atomic).
     #[error("No active operation")]

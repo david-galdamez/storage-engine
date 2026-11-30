@@ -10,10 +10,6 @@ pub mod file_header;
 pub mod freelist;
 mod op;
 pub mod page;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into Pager in phase 4 step 2")
-)]
 mod pool;
 pub mod slotted;
 pub mod types;

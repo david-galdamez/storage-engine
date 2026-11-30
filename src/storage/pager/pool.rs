@@ -200,6 +200,7 @@ impl BufferPool {
         Ok(())
     }
 
+    #[cfg(test)]
     /// Drops every frame, dirty or not (callers write back first). Stats are kept.
     pub fn clear(&mut self) {
         self.arena.clear();
@@ -209,12 +210,14 @@ impl BufferPool {
     }
 
     /// Returns a copy of the activity counters.
+    #[cfg(test)]
     #[must_use]
     pub const fn stats(&self) -> PoolStats {
         self.stats
     }
 
     /// Number of cached frames.
+    #[cfg(test)]
     #[must_use]
     pub const fn len(&self) -> usize {
         self.metas.len()

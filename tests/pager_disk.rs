@@ -678,6 +678,7 @@ fn page_0_can_be_read() -> anyhow::Result<()> {
 fn reading_a_corrupted_page_reports_its_id() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 512, 2)?;
+    pager.set_pool_capacity(0)?; // a cached page would hide the corruption
     pager.write_page(PageId::new(2), &mut page_with(512, 7)?)?;
     flip_byte(&path, 1324)?; // byte 300 of page 2
     let mut buf = vec![0u8; 512];

@@ -1,6 +1,7 @@
 //! Disk I/O: reading and writing pages at `page_id * page_size` offsets.
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs::{File, OpenOptions},
     os::unix::fs::FileExt,
@@ -14,6 +15,7 @@ use crate::storage::{
         freelist::{decode_free_page, encode_free_page},
         op::OpState,
         page::{set_page_lsn, stamp_checksum, verify_checksum},
+        pool::BufferPool,
         types::{PageId, PageSize},
     },
     wal::{
@@ -23,6 +25,9 @@ use crate::storage::{
         recovery::{RecoveryReport, recover},
     },
 };
+
+/// Default number of page frames in the buffer pool (4 MiB at 4 KiB pages).
+const DEFAULT_POOL_CAPACITY: usize = 1024;
 
 /// WAL length (4 MiB) above which a commit triggers a checkpoint (ADR 0006, D8).
 const DEFAULT_CHECKPOINT_THRESHOLD: u64 = 4 * 1024 * 1024;
@@ -39,8 +44,11 @@ pub struct PagerOptions {
 ///
 /// Page N lives at byte offset `N * page_size`. Page 0 holds the file header
 /// and is managed by the pager itself. The pager stamps the checksum of every
-/// page it writes and verifies it on every page it reads. It does not cache
-/// pages: every call goes to the file.
+/// page it writes and verifies it on every page it reads (when a page is loaded
+/// from the file; a cached page is trusted, ADR 0007). Pages read from the file
+/// are kept in a fixed-size buffer pool with CLOCK eviction. In this step the
+/// pool is write-through: commit still writes the file and the pool never
+/// holds dirty frames.
 ///
 /// Every change runs inside an atomic operation (ADR 0006): the changed pages
 /// are held in memory and, at commit, written to the WAL as one record and then
@@ -71,6 +79,9 @@ pub struct Pager {
     /// Set when a commit failed at or after the WAL fsync. Every later call
     /// fails with [`PagerError::Poisoned`].
     poisoned: bool,
+    /// Page cache (ADR 0007). Accessed only with `try_borrow(_mut)`, so
+    /// reads can stay `&self`; `Send` but not `Sync`.
+    pool: RefCell<BufferPool>,
 }
 
 impl Pager {
@@ -117,6 +128,10 @@ impl Pager {
             op: None,
             wal_buf: Vec::new(),
             poisoned: false,
+            pool: RefCell::new(BufferPool::new(
+                pager_option.page_size.as_usize(),
+                DEFAULT_POOL_CAPACITY,
+            )),
         })
     }
 
@@ -187,6 +202,10 @@ impl Pager {
             op: None,
             wal_buf: Vec::new(),
             poisoned: false,
+            pool: RefCell::new(BufferPool::new(
+                file_header.page_size.as_usize(),
+                DEFAULT_POOL_CAPACITY,
+            )),
         };
         pager.file.read_exact_at(&mut pager.scratch, 0)?;
 
@@ -308,23 +327,32 @@ impl Pager {
         if let Some(op) = &self.op {
             if let Some(image) = op.dirty.get(&page_id) {
                 buffer.copy_from_slice(image);
+                return verify(page_id, buffer);
             } else if page_id.get() >= op.header_before.page_count {
                 // Grown in this operation: the file has no bytes there yet.
                 // Behave like the zero-filled page it will become.
                 buffer.fill(0);
-            } else {
-                self.file.read_exact_at(buffer, page_offset)?;
+                return verify(page_id, buffer);
             }
-        } else {
-            self.file.read_exact_at(buffer, page_offset)?;
         }
 
-        verify_checksum(buffer).map_err(|e| PagerError::Corrupted {
-            page: page_id,
-            source: e,
-        })?;
-
+        let mut pool = self
+            .pool
+            .try_borrow_mut()
+            .map_err(|_| PagerError::PoolBusy)?;
+        if let Some(frame) = pool.get(page_id) {
+            buffer.copy_from_slice(frame);
+            return Ok(());
+        }
+        self.file.read_exact_at(buffer, page_offset)?;
+        verify(page_id, buffer)?;
+        pool.insert(page_id, buffer, false, |id, d| self.write_frame(id, d))?;
         Ok(())
+    }
+
+    /// Writes one page image at its offset in the data file (no fsync).
+    fn write_frame(&self, id: PageId, image: &[u8]) -> std::io::Result<()> {
+        self.file.write_all_at(image, id.offset(self.page_size()))
     }
 
     /// Stamps the page LSN and the checksum into `buffer`, then writes it as
@@ -774,7 +802,7 @@ impl Pager {
             return Err(e.into());
         }
 
-        if let Err(e) = self.apply(&op) {
+        if let Err(e) = self.apply(&op).and_then(|()| self.refresh_pool(&op)) {
             self.poisoned = true;
             return Err(e);
         }
@@ -803,6 +831,49 @@ impl Pager {
 
         Ok(())
     }
+
+    /// Caches every committed image as a clean frame (the file already has
+    /// it), so no cached page is stale. Inserting all rather than refreshing
+    /// only cached pages keeps the commit shape of write-back (step 3).
+    fn refresh_pool(&self, op: &OpState) -> Result<(), PagerError> {
+        let mut pool = self
+            .pool
+            .try_borrow_mut()
+            .map_err(|_| PagerError::PoolBusy)?;
+        for (id, image) in &op.dirty {
+            pool.insert(*id, image, false, |id, d| self.write_frame(id, d))?;
+        }
+        Ok(())
+    }
+
+    /// Sets the number of page frames of the buffer pool. Writes back every
+    /// dirty frame, empties the pool and applies the new capacity. 0 turns
+    /// caching off: every read goes to the file (the Phase 3 behaviour).
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if an earlier commit failed.
+    /// - [`PagerError::OperationInProgress`] if called inside
+    ///   [`Pager::atomic`].
+    /// - [`PagerError::PoolBusy`] if the pool is borrowed (not reachable).
+    /// - [`PagerError::Io`] if a write-back fails; the pool is left as it was.
+    pub fn set_pool_capacity(&mut self, frames: usize) -> Result<(), PagerError> {
+        self.check_poisoned()?;
+        if self.op.is_some() {
+            return Err(PagerError::OperationInProgress);
+        }
+        let page_size = self.page_size();
+        let file = &self.file;
+        let pool = self.pool.get_mut();
+        pool.write_back_all(|id, d| file.write_all_at(d, id.offset(page_size)))?;
+        *pool = BufferPool::new(page_size.as_usize(), frames);
+        Ok(())
+    }
+}
+
+/// Verifies the checksum of a page just read, naming `page` on failure.
+fn verify(page: PageId, buffer: &[u8]) -> Result<(), PagerError> {
+    verify_checksum(buffer).map_err(|e| PagerError::Corrupted { page, source: e })
 }
 
 impl Drop for Pager {
