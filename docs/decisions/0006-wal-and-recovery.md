@@ -1,6 +1,6 @@
 # 0006. Write-ahead log and crash recovery
 
-- Status: proposed
+- Status: accepted (Phase 3, step 10, 2026-11-29)
 - Date: 2026-11-27
 
 ## Context
@@ -338,3 +338,42 @@ after the images are written.
   analysis pass; the `kind` byte and the WAL `version` leave room for them.
 - Amends ADR 0003 (page LSN used; amendment d closed) and ADR 0005
   (amendment 5). No new dependency, no `unsafe`.
+
+## Amendment 1 (2026-11-29): implementation notes
+
+Details settled while implementing Phase 3 (steps 1 to 9). None of them
+changes the decisions above.
+
+- `Pager::create` returns an `AlreadyExists` I/O error if `<db>-wal` exists,
+  before it creates anything, so a stale log is never replayed into a new
+  database. The REPL reports it as `StaleWal`. Page 0 of a new file is written
+  and fsynced directly (page LSN 0), not through the WAL.
+- An operation that changes no page writes no record (for example deleting a
+  missing key, or a put that fails on a too-long key).
+- `checkpoint` does nothing when the WAL holds no records. Inside `atomic` it
+  returns `PagerError::OperationInProgress`. The reset order is: write the
+  header with the new `base_lsn` (old `base_lsn` + old end), fsync, then
+  `set_len(32)`.
+- `Wal::open` sets `end` to the file length, so no append can overwrite bytes
+  before recovery resets the log.
+- Recovery checks the page size before replay only when page 0 decodes, and
+  again after replay (a torn page 0 may be repaired by its image). It runs
+  `set_len(page_count * page_size)` only if the replayed page 0 has a valid
+  checksum. A header-only WAL is not reset (no fsync per open). A WAL with
+  bytes past the header but no valid record is still reset, so `base_lsn` moves
+  past those bytes.
+- A stale tail can complete a cut record (found by `tests/crash_model.rs`). A
+  record is valid when its bytes are valid, not when its fsync finished. If
+  stale bytes after a cut equal the missing tail of the record, the record is
+  whole on disk and recovery replays it. Atomicity is kept: the operation was
+  never acknowledged, so both outcomes are allowed, and the database never
+  holds its images because they are applied only after the fsync.
+- The decoder does not check that page ids are ascending. The encoder writes
+  them ascending (the dirty map is a `BTreeMap`).
+- A crash inside `Pager::create` (scenario S10 in `tests/crash.rs`) can leave a
+  WAL shorter than 32 bytes. `open` refuses it with `WalError::CorruptHeader`
+  until the `-wal` file is removed by hand. Nothing committed is lost.
+- REPL: `set` and `delete` no longer call `sync()`; durability comes from the
+  commit. The `checkpoint` command and `Drop` on a clean exit empty the WAL.
+- Verification: scenarios S1 to S10 in `tests/crash.rs`, the property test in
+  `tests/crash_model.rs`, and the REPL `SIGKILL` test in `tests/repl.rs`.

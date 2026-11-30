@@ -46,19 +46,19 @@ See [AGENTS.md](../../AGENTS.md) sections 3 and 4.
 
 ## Steps
 
-| #   | Step                 | Goal                                                                                         | Reading (_Database Internals_)                     | Status |
-| --- | -------------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------- | ------ |
-| 0   | ADR and roadmap      | ADR 0006, ADR 0005 amendment 5 (proposed), ADR 0003 note, this file                          | Ch. 5 Recovery; Ch. 3 Checksumming                 | Done   |
-| 1   | WAL codec            | `wal/format.rs`: header and record encode/decode; `LogReader` over a borrowed `&[u8]`        | Ch. 5 Log Semantics; Ch. 3 Checksumming            | Done   |
-| 2   | WAL file             | `wal/log.rs`: `Wal` create, open, append, reset; `SyncMode`; `wal_path`                      | Ch. 5 Write-Ahead Log                              | Done   |
-| 3   | Recovery on open     | `wal/recovery.rs`: replay valid records on `Pager::open`; `create` makes the WAL             | Ch. 5 ARIES (redo only)                            | Done   |
-| 4   | Logged writes        | `Pager::atomic`, autocommit, read-your-writes, deferred growth, page LSN, commit, `Poisoned` | Ch. 5 Steal and Force Policies                     | Done   |
-| 5   | Checkpoint           | `checkpoint()`, `sync()` delegates, threshold, `set_sync_mode`, best-effort `Drop`           | Ch. 5 Checkpoints                                  | Done   |
-| 6   | Atomic B+Tree ops    | Wrap `BTree::create`, `put`, `delete` in `pager.atomic`; ADR 0005 amendment 5 accepted       | Ch. 5; Ch. 4 Propagating Splits and Merges         | Done   |
-| 7   | Crash tests          | WAL cut at every byte, partial and torn page applies, `verify_file` clean after each case    | Ch. 5 Recovery                                     | Done   |
-| 8   | Crash property test  | Random put/delete and a random crash point against a `BTreeMap` model                        | —                                                  | Done   |
-| 9   | REPL                 | "recovered N operations" message on open, `checkpoint` command, writes no longer checkpoint, demo removes `-wal` | — | Done |
-| 10  | Docs                 | README roadmap, AGENTS.md section 9, inspect guide WAL section, ADR 0006 accepted             | —                                                  | To do  |
+| #  | Step                | Goal                                                                                         | Reading (_Database Internals_)             | Status |
+| -- | ------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------ | ------ |
+| 0  | ADR and roadmap     | ADR 0006, ADR 0005 amendment 5 (proposed), ADR 0003 note, this file                          | Ch. 5 Recovery; Ch. 3 Checksumming         | Done   |
+| 1  | WAL codec           | `wal/format.rs`: header and record encode/decode; `LogReader` over a borrowed `&[u8]`        | Ch. 5 Log Semantics; Ch. 3 Checksumming    | Done   |
+| 2  | WAL file            | `wal/log.rs`: `Wal` create, open, append, reset; `SyncMode`; `wal_path`                      | Ch. 5 Write-Ahead Log                      | Done   |
+| 3  | Recovery on open    | `wal/recovery.rs`: replay valid records on `Pager::open`; `create` makes the WAL             | Ch. 5 ARIES (redo only)                    | Done   |
+| 4  | Logged writes       | `Pager::atomic`, autocommit, read-your-writes, deferred growth, page LSN, commit, `Poisoned` | Ch. 5 Steal and Force Policies             | Done   |
+| 5  | Checkpoint          | `checkpoint()`, `sync()` delegates, threshold, `set_sync_mode`, best-effort `Drop`           | Ch. 5 Checkpoints                          | Done   |
+| 6  | Atomic B+Tree ops   | Wrap `BTree::create`, `put`, `delete` in `pager.atomic`; ADR 0005 amendment 5 accepted       | Ch. 5; Ch. 4 Propagating Splits and Merges | Done   |
+| 7  | Crash tests         | WAL cut at every byte, partial and torn page applies, `verify_file` clean after each case    | Ch. 5 Recovery                             | Done   |
+| 8  | Crash property test | Random put/delete and a random crash point against a `BTreeMap` model                        | —                                          | Done   |
+| 9  | REPL                | Recovery message on open, `checkpoint` command, no checkpoint per write, demo removes `-wal` | —                                          | Done   |
+| 10 | Docs                | README roadmap, AGENTS.md section 9, inspect guide WAL section, ADR 0006 accepted            | —                                          | Done   |
 
 One commit per step on `feat/wal`.
 
@@ -81,3 +81,11 @@ One commit per step on `feat/wal`.
   `WalError::CorruptHeader` until the `-wal` file is removed by hand. Nothing
   committed is lost: the database has no operations yet.
 - Dirty-page copies are owned `Vec<u8>` until the buffer pool (Phase 4).
+- A `-wal` file without its database is refused (`Pager::create` returns
+  `AlreadyExists`, the REPL `StaleWal`); remove it by hand.
+- `kill -9` only tests a process crash: the OS still writes the pages the
+  process already gave it. Power-loss states (unwritten or torn pages) are
+  simulated in `tests/crash.rs` and `tests/crash_model.rs`.
+- `pager_demo` checkpoints before it exits, so its WAL is always a bare header.
+  Records are shown through the REPL (inspect guide). A demo flag that keeps
+  records is a possible follow-up.
