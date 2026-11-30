@@ -10,5 +10,7 @@ pub mod file_header;
 pub mod freelist;
 mod op;
 pub mod page;
+mod pool;
+pub use pool::PoolStats;
 pub mod slotted;
 pub mod types;

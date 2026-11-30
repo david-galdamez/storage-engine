@@ -1,8 +1,9 @@
 //! Crash tests (Phase 3, step 7; ADR 0006, "Recovery" and "Torn writes").
 //!
 //! A fixture runs five logged operations on a 512-byte-page database and
-//! snapshots both files after each one (copied while the pager is alive, so no
-//! checkpoint touches them). Every test then builds the files a crash could
+//! snapshots the WAL and the logical state after each one (the pager is alive,
+//! so no checkpoint runs; the database snapshots are rebuilt from the WAL
+//! images, see `rebuild_databases`). Every test then builds the files a crash could
 //! leave behind, opens them with `Pager::open`, and checks the result against
 //! the snapshot it must be equal to.
 //!
@@ -145,6 +146,28 @@ fn snapshot(pager: &Pager, db: &Path, trees: &[(BTree, &Model)]) -> Result<Snaps
     })
 }
 
+/// The pool is write-back: while the pager is alive the file still holds
+/// `D0`, so `Dk` is rebuilt as `D(k-1)` with the images of record `k` written
+/// over it, `page_count` pages long. These are the bytes the Phase 3 commit
+/// wrote, and a crash can leave this file (every dirty frame evicted or written
+/// back, WAL not yet reset).
+fn rebuild_databases(snaps: &mut [Snapshot], images: &[Vec<(PageId, Vec<u8>)>]) -> Result<()> {
+    for (k, record) in images.iter().enumerate() {
+        let mut db = snaps.get(k).context("snap")?.db.clone();
+        for (id, image) in record {
+            overlay(&mut db, *id, image)?;
+        }
+        let next = k.checked_add(1).context("overflow")?;
+        let snap = snaps.get_mut(next).context("snap")?;
+        let len = usize::try_from(snap.page_count)?
+            .checked_mul(PAGE_SIZE)
+            .context("overflow")?;
+        db.resize(len, 0);
+        snap.db = db;
+    }
+    Ok(())
+}
+
 impl Fixture {
     fn build() -> Result<Self> {
         let (_dir, db_path) = temp_db()?;
@@ -236,6 +259,8 @@ impl Fixture {
         );
         ensure!(ends.last() == Some(&wal.len()), "the WAL has a stale tail");
         ensure!(u64::try_from(wal.len())? == wal_end);
+
+        rebuild_databases(&mut snaps, &images)?;
 
         let mut total = 0u64;
         for (k, snap) in snaps.iter_mut().enumerate() {

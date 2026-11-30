@@ -1,6 +1,7 @@
 //! Disk I/O: reading and writing pages at `page_id * page_size` offsets.
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs::{File, OpenOptions},
     os::unix::fs::FileExt,
@@ -14,6 +15,7 @@ use crate::storage::{
         freelist::{decode_free_page, encode_free_page},
         op::OpState,
         page::{set_page_lsn, stamp_checksum, verify_checksum},
+        pool::{BufferPool, PoolStats},
         types::{PageId, PageSize},
     },
     wal::{
@@ -23,6 +25,9 @@ use crate::storage::{
         recovery::{RecoveryReport, recover},
     },
 };
+
+/// Default number of page frames in the buffer pool (4 MiB at 4 KiB pages).
+const DEFAULT_POOL_CAPACITY: usize = 1024;
 
 /// WAL length (4 MiB) above which a commit triggers a checkpoint (ADR 0006, D8).
 const DEFAULT_CHECKPOINT_THRESHOLD: u64 = 4 * 1024 * 1024;
@@ -39,8 +44,13 @@ pub struct PagerOptions {
 ///
 /// Page N lives at byte offset `N * page_size`. Page 0 holds the file header
 /// and is managed by the pager itself. The pager stamps the checksum of every
-/// page it writes and verifies it on every page it reads. It does not cache
-/// pages: every call goes to the file.
+/// page it writes and verifies it on every page it reads (when a page is loaded
+/// from the file; a cached page is trusted, ADR 0007). Pages read from the file
+/// are kept in a fixed-size buffer pool with CLOCK eviction. The pool is
+/// write-back (no-force for data pages): commit makes an operation durable in
+/// the WAL and installs its pages as dirty frames; the data file is written
+/// only when a dirty frame is evicted or at a checkpoint. Reads never consult
+/// the WAL. With capacity 0 every commit writes straight through.
 ///
 /// Every change runs inside an atomic operation (ADR 0006): the changed pages
 /// are held in memory and, at commit, written to the WAL as one record and then
@@ -55,7 +65,8 @@ pub struct Pager {
     /// One page of reusable memory for writing page 0, so updating the header
     /// does not allocate.
     scratch: Box<[u8]>,
-    /// The write-ahead log (ADR 0006). Empty in normal use until step 4.
+    /// The write-ahead log (ADR 0006). Holds the records since the last
+    /// checkpoint.
     wal: Wal,
     /// Whether fsyncs happen. `Full` unless [`Pager::set_sync_mode`] changed it.
     sync_mode: SyncMode,
@@ -71,6 +82,9 @@ pub struct Pager {
     /// Set when a commit failed at or after the WAL fsync. Every later call
     /// fails with [`PagerError::Poisoned`].
     poisoned: bool,
+    /// Page cache (ADR 0007). Accessed only with `try_borrow(_mut)`, so
+    /// reads can stay `&self`; `Send` but not `Sync`.
+    pool: RefCell<BufferPool>,
 }
 
 impl Pager {
@@ -117,6 +131,10 @@ impl Pager {
             op: None,
             wal_buf: Vec::new(),
             poisoned: false,
+            pool: RefCell::new(BufferPool::new(
+                pager_option.page_size.as_usize(),
+                DEFAULT_POOL_CAPACITY,
+            )),
         })
     }
 
@@ -187,6 +205,10 @@ impl Pager {
             op: None,
             wal_buf: Vec::new(),
             poisoned: false,
+            pool: RefCell::new(BufferPool::new(
+                file_header.page_size.as_usize(),
+                DEFAULT_POOL_CAPACITY,
+            )),
         };
         pager.file.read_exact_at(&mut pager.scratch, 0)?;
 
@@ -308,23 +330,32 @@ impl Pager {
         if let Some(op) = &self.op {
             if let Some(image) = op.dirty.get(&page_id) {
                 buffer.copy_from_slice(image);
+                return verify(page_id, buffer);
             } else if page_id.get() >= op.header_before.page_count {
                 // Grown in this operation: the file has no bytes there yet.
                 // Behave like the zero-filled page it will become.
                 buffer.fill(0);
-            } else {
-                self.file.read_exact_at(buffer, page_offset)?;
+                return verify(page_id, buffer);
             }
-        } else {
-            self.file.read_exact_at(buffer, page_offset)?;
         }
 
-        verify_checksum(buffer).map_err(|e| PagerError::Corrupted {
-            page: page_id,
-            source: e,
-        })?;
-
+        let mut pool = self
+            .pool
+            .try_borrow_mut()
+            .map_err(|_| PagerError::PoolBusy)?;
+        if let Some(frame) = pool.get(page_id) {
+            buffer.copy_from_slice(frame);
+            return Ok(());
+        }
+        self.file.read_exact_at(buffer, page_offset)?;
+        verify(page_id, buffer)?;
+        pool.insert(page_id, buffer, false, |id, d| self.write_frame(id, d))?;
         Ok(())
+    }
+
+    /// Writes one page image at its offset in the data file (no fsync).
+    fn write_frame(&self, id: PageId, image: &[u8]) -> std::io::Result<()> {
+        self.file.write_all_at(image, id.offset(self.page_size()))
     }
 
     /// Stamps the page LSN and the checksum into `buffer`, then writes it as
@@ -547,17 +578,21 @@ impl Pager {
     /// database file, then resets the WAL (header rewritten with a raised
     /// `base_lsn`, fsync, truncate to the header), so LSNs keep increasing.
     ///
-    /// Does nothing when the WAL holds no records: every write to the database
-    /// file comes from a commit that went through the WAL, so an empty WAL
-    /// means the file was already synced by the last checkpoint or by recovery.
+    /// First writes every dirty pool frame to the database file (the WAL rule:
+    /// those images are already in the WAL), then fsyncs, then resets the WAL.
+    ///
+    /// Does nothing when the WAL holds no records: pages become dirty or reach
+    /// the database file only through a commit that went through the WAL, so
+    /// an empty WAL means no dirty frames and a file already synced by the
+    /// last checkpoint or by recovery.
     ///
     /// # Errors
     ///
     /// - [`PagerError::Poisoned`] if an earlier commit failed.
     /// - [`PagerError::OperationInProgress`] if called inside
     ///   [`Pager::atomic`]. The pager is left as it was.
-    /// - [`PagerError::Io`] if the database fsync fails, or [`PagerError::Wal`]
-    ///   if the WAL reset fails. Both poison the pager: a failed fsync cannot
+    /// - [`PagerError::Io`] if a write-back or the database fsync fails, or
+    ///   [`PagerError::Wal`] if the WAL reset fails. All poison the pager: a failed fsync cannot
     ///   be retried, and a half-done reset would let a later append write a
     ///   record that recovery rejects. The WAL is never truncated before the
     ///   database file is synced, so reopening recovers everything.
@@ -572,6 +607,16 @@ impl Pager {
     fn checkpoint_inner(&mut self) -> Result<(), PagerError> {
         if self.wal.end() <= u64::try_from(HEADER_SIZE).unwrap_or(u64::MAX) {
             return Ok(());
+        }
+        let page_size = self.page_size();
+        let file = &self.file;
+        if let Err(e) = self
+            .pool
+            .get_mut()
+            .write_back_all(|id, d| file.write_all_at(d, id.offset(page_size)))
+        {
+            self.poisoned = true;
+            return Err(e.into());
         }
         if self.sync_mode == SyncMode::Full
             && let Err(e) = self.file.sync_all()
@@ -774,7 +819,7 @@ impl Pager {
             return Err(e.into());
         }
 
-        if let Err(e) = self.apply(&op) {
+        if let Err(e) = self.apply().and_then(|()| self.install_pool(&op)) {
             self.poisoned = true;
             return Err(e);
         }
@@ -789,13 +834,10 @@ impl Pager {
         Ok(())
     }
 
-    /// Writes every image of a committed operation to the database file, then
-    /// sets the file length to `page_count * page_size`.
-    fn apply(&self, op: &OpState) -> Result<(), PagerError> {
+    /// Sets the database file length to `page_count * page_size`. The page
+    /// images themselves reach the file later, from the pool (write-back).
+    fn apply(&self) -> Result<(), PagerError> {
         let page_size = self.page_size();
-        for (id, image) in &op.dirty {
-            self.file.write_all_at(image, id.offset(page_size))?;
-        }
         let len = u64::from(self.file_header.page_count)
             .checked_mul(u64::from(page_size.get()))
             .ok_or(PagerError::DatabaseFull)?;
@@ -803,6 +845,59 @@ impl Pager {
 
         Ok(())
     }
+
+    /// Installs every committed image as a dirty frame (the WAL has it; the
+    /// file gets it on eviction or checkpoint), so no cached page is stale.
+    /// Evicting a dirty victim writes it back; capacity 0 writes through.
+    fn install_pool(&self, op: &OpState) -> Result<(), PagerError> {
+        let mut pool = self
+            .pool
+            .try_borrow_mut()
+            .map_err(|_| PagerError::PoolBusy)?;
+        for (id, image) in &op.dirty {
+            pool.insert(*id, image, true, |id, d| self.write_frame(id, d))?;
+        }
+        Ok(())
+    }
+
+    /// Returns a copy of the buffer pool counters.
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::PoolBusy`] if the pool is borrowed (not reachable).
+    pub fn pool_stats(&self) -> Result<PoolStats, PagerError> {
+        let pool = self.pool.try_borrow().map_err(|_| PagerError::PoolBusy)?;
+        Ok(pool.stats())
+    }
+
+    /// Sets the number of page frames of the buffer pool. Writes back every
+    /// dirty frame, empties the pool and applies the new capacity. 0 turns
+    /// caching off: every read goes to the file (the Phase 3 behaviour).
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if an earlier commit failed.
+    /// - [`PagerError::OperationInProgress`] if called inside
+    ///   [`Pager::atomic`].
+    /// - [`PagerError::PoolBusy`] if the pool is borrowed (not reachable).
+    /// - [`PagerError::Io`] if a write-back fails; the pool is left as it was.
+    pub fn set_pool_capacity(&mut self, frames: usize) -> Result<(), PagerError> {
+        self.check_poisoned()?;
+        if self.op.is_some() {
+            return Err(PagerError::OperationInProgress);
+        }
+        let page_size = self.page_size();
+        let file = &self.file;
+        let pool = self.pool.get_mut();
+        pool.write_back_all(|id, d| file.write_all_at(d, id.offset(page_size)))?;
+        *pool = BufferPool::new(page_size.as_usize(), frames);
+        Ok(())
+    }
+}
+
+/// Verifies the checksum of a page just read, naming `page` on failure.
+fn verify(page: PageId, buffer: &[u8]) -> Result<(), PagerError> {
+    verify_checksum(buffer).map_err(|e| PagerError::Corrupted { page, source: e })
 }
 
 impl Drop for Pager {
@@ -912,6 +1007,32 @@ mod tests {
         pager.poisoned = true;
         drop(pager);
         ensure!(std::fs::metadata(&wal)?.len() == len);
+        Ok(())
+    }
+
+    /// A poisoned pager holding dirty frames must not write them back when
+    /// dropped (the WAL covers them), and reopening recovers every commit.
+    #[test]
+    fn poisoned_drop_keeps_dirty_frames_off_the_file_and_recovers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("p.db");
+        let mut pager = Pager::create(&path, PagerOptions::default())?;
+        pager.set_checkpoint_threshold(u64::MAX);
+        let id = pager.allocate_page()?;
+        let mut page = vec![9u8; pager.page_size().as_usize()];
+        pager.write_page(id, &mut page)?;
+        let file_before = std::fs::read(&path)?;
+        pager.poisoned = true;
+        drop(pager);
+        ensure!(
+            std::fs::read(&path)? == file_before,
+            "no write-back on drop"
+        );
+
+        let pager = Pager::open(&path)?;
+        let mut got = vec![0u8; pager.page_size().as_usize()];
+        pager.read_page(id, &mut got)?;
+        ensure!(got == page);
         Ok(())
     }
 

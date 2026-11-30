@@ -337,6 +337,12 @@ AGENTS.md section 5.1 asks to try borrowing first:
 **Decision:** option 6. The page buffers stay owned `Vec<u8>` as in option 7
 of this ADR.
 
+**Revisited in Phase 4 (2026-11-30, ADR 0007): unchanged.** The buffer pool is
+the owner of cached pages, but reads still copy a page out of it into a
+buffer the caller owns, so the B+Tree still owns its page buffers and the
+separator stays an owned `Vec<u8>`. It can go only once reads lend frame
+guards (Phase 9).
+
 ## Amendment 2 (2026-11-25): scan at the engine level
 
 Phase 2, step 10c adds `StorageEngine::scan`. Option 7 of this ADR lends

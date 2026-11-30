@@ -9,7 +9,8 @@ use crate::storage::pager::{file_header::FileHeader, types::PageId};
 /// Policies").
 ///
 /// The map owns one copy of each changed page: see the "Owned data" note in
-/// ADR 0006. It goes away with the buffer pool in Phase 4.
+/// ADR 0006. At commit the images go to the WAL and into the buffer pool as dirty
+/// frames (write-back, ADR 0007); the data file gets them later.
 #[derive(Debug)]
 pub(super) struct OpState {
     /// Changed pages (stamped images, page 0 included), in ascending id order.

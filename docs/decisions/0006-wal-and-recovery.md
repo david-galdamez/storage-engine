@@ -377,3 +377,27 @@ changes the decisions above.
   commit. The `checkpoint` command and `Drop` on a clean exit empty the WAL.
 - Verification: scenarios S1 to S10 in `tests/crash.rs`, the property test in
   `tests/crash_model.rs`, and the REPL `SIGKILL` test in `tests/repl.rs`.
+
+## Amendment 2 (2026-11-30): buffer pool
+
+- Status: accepted (Phase 4, step 5, 2026-11-30; see ADR 0007)
+
+ADR 0007 adds a buffer pool inside the pager. The WAL format, the record
+protocol, recovery and the no-steal rule do not change. Two steps of this ADR
+do:
+
+- **Commit, step 4 ("apply").** After the WAL append, the commit installs the
+  operation's images in the buffer pool as dirty frames instead of calling
+  `pwrite` for each one. With pool capacity 0 it still writes the images to
+  the data file, as before. `set_len(page_count * page_size)` stays in commit.
+  An error while installing poisons the pager, as `apply` did.
+- **Checkpoint, new step 0.** Before the data-file `fsync`, write back every
+  dirty frame. A failure poisons the pager: the WAL is the only copy of those
+  pages and must not be reset. `Drop`, `sync()`, the threshold checkpoint and
+  the checkpoint at the end of recovery all go through the same function.
+- **Owned data.** The paragraph above says the buffer pool replaces the dirty
+  map copies. It does not: `OpState.dirty` stays, because pinned pool frames
+  would break abort under write-back (the overwritten frame may be the only
+  in-memory copy of the latest committed version) and a large operation could
+  exhaust the pool (ADR 0007, option 2). The pool owns the committed pages;
+  the map owns the uncommitted ones.

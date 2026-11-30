@@ -25,7 +25,9 @@
 //!
 //! An epoch runs from one checkpoint to the next. A commit appends the record,
 //! fsyncs the WAL, writes the images in ascending page id, and sets the file
-//! length. The database is fsynced only at a checkpoint (the tests run with
+//! length (with the write-back pool the images reach the file later, on
+//! eviction or at the checkpoint; the crash states below are the ones that
+//! leaves). The database is fsynced only at a checkpoint (the tests run with
 //! `SyncMode::Off` and a threshold of `u64::MAX`, which keeps the write order
 //! but not the fsyncs). So a crash inside epoch `e` leaves:
 //!
@@ -313,6 +315,9 @@ struct State {
     roots: Vec<PageId>,
     /// `wal().end()`.
     wal_end: u64,
+    /// The database file as it lies on disk at this moment (write-back and
+    /// eviction may have put some pages of the epoch there and not others).
+    db: Vec<u8>,
 }
 
 /// What the files hold at one checkpoint and until the next.
@@ -335,14 +340,15 @@ struct Run {
     saw_overflow: bool,
 }
 
-fn state(pager: &Pager, trees: &[BTree], acts_done: usize) -> State {
-    State {
+fn state(pager: &Pager, trees: &[BTree], acts_done: usize, path: &Path) -> Result<State> {
+    Ok(State {
         acts_done,
         page_count: pager.page_count(),
         free_pages: pager.free_page_count(),
         roots: trees.iter().map(|t| t.root()).collect(),
         wal_end: pager.wal().end(),
-    }
+        db: fs::read(path)?,
+    })
 }
 
 /// Runs one act. Returns the tree it changed, if any.
@@ -372,30 +378,40 @@ fn apply(pager: &mut Pager, trees: &mut Vec<BTree>, act: &Act) -> Result<Option<
     }
 }
 
-/// Reads both files while the pager is alive and stores the epoch.
+/// Reads the WAL while the pager is alive, checkpoints, then reads the
+/// database and stores the epoch. The pool is write-back, so the database only
+/// holds `D_n` once the checkpoint wrote the dirty frames back.
 fn close_epoch(
     run: &mut Run,
-    pager: &Pager,
+    pager: &mut Pager,
     trees: &[BTree],
     path: &Path,
     base: Vec<u8>,
     states: Vec<State>,
 ) -> Result<()> {
     run.saw_overflow |= verify_file(pager, trees)?.overflow_pages > 0;
+    let wal = fs::read(wal_path(path))?;
+    pager.checkpoint()?;
     run.epochs.push(Epoch {
         base,
-        wal: fs::read(wal_path(path))?,
+        wal,
         end_db: fs::read(path)?,
         states,
     });
     Ok(())
 }
 
-/// Runs the acts on a fresh database (T1 created and checkpointed first) and
-/// keeps the files of every epoch.
-fn run(acts: &[Act]) -> Result<Run> {
+/// Buffer pool frames of the default pager.
+const DEFAULT_FRAMES: usize = 1024;
+/// Frames of the small pool: committed dirty frames are evicted mid-epoch.
+const SMALL_FRAMES: usize = 3;
+
+/// Runs the acts on a fresh database (T1 created and checkpointed first) with
+/// a pool of `frames` frames, and keeps the files of every epoch.
+fn run(acts: &[Act], frames: usize) -> Result<Run> {
     let (_dir, path) = temp_db()?;
     let mut pager = new_pager(&path)?;
+    pager.set_pool_capacity(frames)?;
     pager.set_checkpoint_threshold(u64::MAX);
     let mut trees = vec![BTree::create(&mut pager)?];
     pager.checkpoint()?;
@@ -406,7 +422,7 @@ fn run(acts: &[Act]) -> Result<Run> {
         saw_overflow: false,
     };
     let mut base = fs::read(&path)?;
-    let mut states = vec![state(&pager, &trees, 0)];
+    let mut states = vec![state(&pager, &trees, 0, &path)?];
     let header = u64::try_from(HEADER_SIZE)?;
     for (i, act) in acts.iter().enumerate() {
         let done = i.checked_add(1).context("overflow")?;
@@ -414,15 +430,14 @@ fn run(acts: &[Act]) -> Result<Run> {
             if pager.wal().end() > header {
                 close_epoch(
                     &mut run,
-                    &pager,
+                    &mut pager,
                     &trees,
                     &path,
                     std::mem::take(&mut base),
                     std::mem::take(&mut states),
                 )?;
-                pager.checkpoint()?;
                 base = fs::read(&path)?;
-                states = vec![state(&pager, &trees, done)];
+                states = vec![state(&pager, &trees, done, &path)?];
             }
             continue;
         }
@@ -432,10 +447,10 @@ fn run(acts: &[Act]) -> Result<Run> {
             run.max_height = run.max_height.max(height);
         }
         if pager.wal().end() != before {
-            states.push(state(&pager, &trees, done));
+            states.push(state(&pager, &trees, done, &path)?);
         }
     }
-    close_epoch(&mut run, &pager, &trees, &path, base, states)?;
+    close_epoch(&mut run, &mut pager, &trees, &path, base, states)?;
     Ok(run)
 }
 
@@ -562,6 +577,8 @@ enum Fill {
     Prefix(usize),
     /// Per page in id order: 0 is the base, `v` is the `v`-th image written.
     Pages(Vec<usize>),
+    /// The file the live pager had after `k` records (real evictions).
+    Snapshot(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -673,6 +690,7 @@ fn build(view: &View<'_>, spec: &Spec) -> Result<(Vec<u8>, Vec<u8>)> {
             .map(|v| v.iter().filter(|(k, _)| k <= j).count())
             .collect(),
         Fill::Pages(choices) => choices.clone(),
+        Fill::Snapshot(_) => vec![0; vers.len()],
     };
     let base = view.epoch.base.as_slice();
     let mut db = base.to_vec();
@@ -691,6 +709,9 @@ fn build(view: &View<'_>, spec: &Spec) -> Result<(Vec<u8>, Vec<u8>)> {
     }
     if let Fill::Prefix(j) = &spec.fill {
         grow_to(&mut db, file_len(view.state(*j)?.page_count)?);
+    }
+    if let Fill::Snapshot(k) = &spec.fill {
+        db.clone_from(&view.state(*k)?.db);
     }
     if spec.grow {
         grow_to(&mut db, file_len(view.state(r)?.page_count)?);
@@ -817,7 +838,7 @@ fn check_contents(pager: &Pager, state: &State, models: &[Model]) -> Result<()> 
 
 fn run_case(ops: &[Op], crashes: &[Crash]) -> Result<()> {
     let acts = resolve_ops(ops);
-    let run = run(&acts)?;
+    let run = run(&acts, DEFAULT_FRAMES)?;
     let views = views(&run)?;
     let dir = tempfile::tempdir()?;
     for crash in crashes {
@@ -843,6 +864,57 @@ proptest! {
         crashes in prop::collection::vec(crash(), 1..=3),
     ) {
         run_case(&ops, &crashes).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
+    }
+}
+
+/// Crashes with a small pool: the database is the real file the live pager
+/// had after `k` records, with the WAL cut at the end of record `k` or inside
+/// record `k + 1`. `picks` are (epoch, k, optional byte inside the next record).
+fn run_snapshot_case(ops: &[Op], picks: &[(Index, Index, Option<Index>)]) -> Result<()> {
+    let acts = resolve_ops(ops);
+    let run = run(&acts, SMALL_FRAMES)?;
+    let views = views(&run)?;
+    let dir = tempfile::tempdir()?;
+    for (epoch, k, byte) in picks {
+        let e = pick(*epoch, views.len()).context("no epochs")?;
+        let view = views.get(e).context("no such epoch")?;
+        let k = pick(*k, view.n().saturating_add(1)).context("k")?;
+        let mut cut = view.end(k)?;
+        if k < view.n()
+            && let Some(byte) = byte
+        {
+            let span = view.end(k.saturating_add(1))?.saturating_sub(cut);
+            cut = cut.saturating_add(pick(*byte, span).unwrap_or(0));
+        }
+        let spec = Spec {
+            cut,
+            fill: Fill::Snapshot(k),
+            tear: None,
+            grow: false,
+            stale: false,
+        };
+        check_crash(dir.path(), &acts, view, &spec)
+            .with_context(|| format!("epoch {e} of {}, {spec:?}", views.len()))?;
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        max_shrink_time: 60_000,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn prop_crash_recovers_the_model_with_eviction(
+        ops in prop::collection::vec(op(), 1..150),
+        picks in prop::collection::vec(
+            (any::<Index>(), any::<Index>(), prop::option::of(any::<Index>())),
+            1..=4,
+        ),
+    ) {
+        run_snapshot_case(&ops, &picks).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
     }
 }
 
@@ -889,7 +961,7 @@ fn fixed_acts() -> Result<Vec<Act>> {
 #[test]
 fn fixed_sequence_crashes_at_every_record() -> Result<()> {
     let acts = fixed_acts()?;
-    let run = run(&acts)?;
+    let run = run(&acts, DEFAULT_FRAMES)?;
     ensure!(run.max_height >= 3, "tallest tree: {}", run.max_height);
     ensure!(run.saw_overflow, "no epoch ended with overflow pages");
     ensure!(run.epochs.len() >= 3, "{} epochs", run.epochs.len());
@@ -929,5 +1001,42 @@ fn fixed_sequence_crashes_at_every_record() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Same fixed sequence with a 3-frame pool: crash at every record boundary
+/// with the real file, and check that some of those files hold a mix (neither
+/// the base nor `D_k`), so the test cannot be vacuous.
+#[test]
+fn fixed_sequence_small_pool_crashes_on_real_files() -> Result<()> {
+    let acts = fixed_acts()?;
+    let run = run(&acts, SMALL_FRAMES)?;
+    let views = views(&run)?;
+    let dir = tempfile::tempdir()?;
+    let mut mixed = 0usize;
+    for (e, view) in views.iter().enumerate() {
+        for k in 0..=view.n() {
+            let snap = &view.state(k)?.db;
+            let d_k = db_at(
+                &view.epoch.base,
+                &view.records,
+                k,
+                view.state(k)?.page_count,
+            )?;
+            if k > 0 && *snap != view.epoch.base && *snap != d_k {
+                mixed = mixed.saturating_add(1);
+            }
+            let spec = Spec {
+                cut: view.end(k)?,
+                fill: Fill::Snapshot(k),
+                tear: None,
+                grow: false,
+                stale: false,
+            };
+            check_crash(dir.path(), &acts, view, &spec)
+                .with_context(|| format!("epoch {e}, record {k}, {spec:?}"))?;
+        }
+    }
+    ensure!(mixed > 0, "no snapshot mixed evicted and unevicted pages");
     Ok(())
 }

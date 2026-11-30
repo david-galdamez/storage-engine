@@ -28,6 +28,8 @@ pub enum Command {
     Verify,
     /// Write every logged operation to the database file and empty the WAL
     Checkpoint,
+    /// Print the buffer pool counters
+    Stats,
     /// Quit the REPL
     Exit,
 }

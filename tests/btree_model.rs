@@ -185,9 +185,10 @@ fn ensure_get(got: Option<&[u8]>, model: &Model, key: &[u8]) -> anyhow::Result<(
 
 // ------------------------------------------------------------ one tree
 
-fn run_single(ops: &[Op]) -> anyhow::Result<()> {
+fn run_single(ops: &[Op], pool: usize) -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = new_pager(&path)?;
+    pager.set_pool_capacity(pool)?;
     let mut tree = BTree::create(&mut pager)?;
     let mut model = Model::new();
 
@@ -235,6 +236,7 @@ fn run_single(ops: &[Op]) -> anyhow::Result<()> {
                 drop(pager);
                 pager = Pager::open(&path)?;
                 pager.set_sync_mode(SyncMode::Off);
+                pager.set_pool_capacity(pool)?;
                 tree = BTree::open(&pager, tree.root())?;
             }
         }
@@ -256,7 +258,13 @@ proptest! {
 
     #[test]
     fn prop_tree_matches_btreemap(ops in prop::collection::vec(op(), 1..300)) {
-        run_single(&ops).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
+        run_single(&ops, 1024).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
+    }
+
+    /// A 3-frame pool evicts on almost every read (ADR 0007).
+    #[test]
+    fn prop_tree_matches_btreemap_with_a_tiny_pool(ops in prop::collection::vec(op(), 1..300)) {
+        run_single(&ops, 3).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
     }
 }
 
@@ -266,11 +274,13 @@ fn reopen_engine(
     mut engine: BTreeEngine,
     path: &Path,
     trees: &[BTree],
+    pool: usize,
 ) -> anyhow::Result<(BTreeEngine, Vec<BTree>)> {
     engine.sync()?;
     drop(engine.into_pager());
     let mut reopened = Pager::open(path)?;
     reopened.set_sync_mode(SyncMode::Off);
+    reopened.set_pool_capacity(pool)?;
     let engine = BTreeEngine::new(reopened);
     let trees = trees
         .iter()
@@ -295,9 +305,11 @@ fn check_all(engine: &BTreeEngine, trees: &[BTree], models: &[Model]) -> anyhow:
 
 /// Runs `ops` on `count` trees of one file. Returns the greatest height each
 /// tree reached.
-fn run_many(count: usize, ops: &[(usize, Op)]) -> anyhow::Result<Vec<usize>> {
+fn run_many(count: usize, ops: &[(usize, Op)], pool: usize) -> anyhow::Result<Vec<usize>> {
     let (_dir, path) = temp_db()?;
-    let mut engine = BTreeEngine::new(new_pager(&path)?);
+    let mut pager = new_pager(&path)?;
+    pager.set_pool_capacity(pool)?;
+    let mut engine = BTreeEngine::new(pager);
     let mut trees = Vec::new();
     for _ in 0..count {
         trees.push(engine.create_tree()?);
@@ -349,7 +361,7 @@ fn run_many(count: usize, ops: &[(usize, Op)]) -> anyhow::Result<Vec<usize>> {
                 )?;
             }
             Op::Reopen => {
-                (engine, trees) = reopen_engine(engine, &path, &trees)?;
+                (engine, trees) = reopen_engine(engine, &path, &trees, pool)?;
             }
         }
         if mutated {
@@ -388,7 +400,15 @@ proptest! {
         count in 2usize..=4,
         ops in prop::collection::vec((0usize..4, op()), 1..400),
     ) {
-        run_many(count, &ops).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
+        run_many(count, &ops, 1024).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
+    }
+
+    #[test]
+    fn prop_many_trees_match_their_models_with_a_tiny_pool(
+        count in 2usize..=4,
+        ops in prop::collection::vec((0usize..4, op()), 1..400),
+    ) {
+        run_many(count, &ops, 3).map_err(|e| TestCaseError::fail(format!("{e:#}")))?;
     }
 }
 
@@ -424,7 +444,7 @@ fn many_trees_reach_three_levels() -> anyhow::Result<()> {
         ops.push((next() % TREES, Op::Delete { key: next() % KEYS }));
     }
 
-    let heights = run_many(TREES, &ops)?;
+    let heights = run_many(TREES, &ops, 1024)?;
     let tall = heights.iter().filter(|&&height| height >= 3).count();
     ensure!(tall >= 3, "only {tall} trees reached 3 levels: {heights:?}");
     Ok(())

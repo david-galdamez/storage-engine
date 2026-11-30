@@ -351,10 +351,11 @@ fn allocation_is_lifo_and_then_grows_the_file() -> anyhow::Result<()> {
 
 #[test]
 fn free_writes_the_free_page_and_the_header_to_disk() -> anyhow::Result<()> {
-    // No sync and no reopen: both writes must already be in the file.
+    // No reopen (a checkpoint writes back the pool): both writes must already be in the file.
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 4)?;
     free_all(&mut pager, &[2, 4])?;
+    pager.checkpoint()?; // write-back: dirty frames reach the file at a checkpoint
 
     let header = header_on_disk(&path)?;
     ensure!(
@@ -496,6 +497,7 @@ fn allocate_reports_a_head_with_a_bad_checksum() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 3)?;
     pager.free_page(PageId::new(3))?;
+    pager.set_pool_capacity(0)?; // the file is edited under a live pager
     patch(&path, file_offset(3, 100)?, &[0xFF])?;
     let before = fs::read(&path)?;
 
@@ -520,6 +522,7 @@ fn allocate_rejects_a_next_page_past_the_end() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 3)?;
     free_all(&mut pager, &[2, 3])?;
+    pager.set_pool_capacity(0)?; // the file is edited under a live pager
     set_u32_and_restamp(&path, 3, OFF_NEXT_FREE, 99)?;
     let before = fs::read(&path)?;
 
@@ -651,6 +654,7 @@ fn verify_reports_a_page_with_a_bad_checksum() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 4)?;
     free_all(&mut pager, &[2, 3, 4])?;
+    pager.set_pool_capacity(0)?; // the file is edited under a live pager
     patch(&path, file_offset(3, 100)?, &[0xFF])?;
 
     let err = verify_err(&pager)?;

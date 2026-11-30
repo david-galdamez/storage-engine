@@ -188,8 +188,12 @@ Every database has a second file, `<db>-wal`, the write-ahead log
 ([ADR 0006](../decisions/0006-wal-and-recovery.md)). Each operation that changes
 the database (an `allocate_page`, a `write_page`, a B+Tree `put`...) is first
 appended to the WAL as **one record holding full images of every page it
-changed**. Only after the record is durable are the pages written to the
-database file. After a crash, recovery replays the valid records ("redo only").
+changed**. Only after the record is durable are the pages installed in the
+buffer pool as dirty frames ([ADR 0007](../decisions/0007-buffer-pool.md)). The
+database file gets them later, on eviction, at a checkpoint or at a clean exit,
+so until then it does not show the committed change (with the pool capacity set
+to 0 it does); the WAL holds it meanwhile. After a crash, recovery replays the
+valid records ("redo only").
 
 ### The demo's WAL: a bare header
 
@@ -339,15 +343,14 @@ xxd -s 0x1000 -l 16 target/wal-demo.db
 ```
 
 ```
-00001000: 388b 8499 0400 0000 7c30 0000 0000 0000  8.......|0......
+00001000: cde9 c9a1 0400 0000 2000 0000 0000 0000  ........ .......
 ```
 
-Its page LSN is `7c 30 ...` = `0x307c`, the LSN of record 2, and its checksum
-`38 8b 84 99` is the same value found as the first four bytes of the image after
-the page id in the dump of record 2 above (`388b 8499`). The pages are written
-to the file after the commit, but the file is not fsynced until the next
-checkpoint: if the machine lost power now, recovery would replay the two records
-from the WAL.
+Page 1 still holds the image that the last checkpoint wrote. Its page LSN is
+`20 00 ...` = `0x20` = 32, the record of `BTree::create`, not `0x307c`, the LSN
+of record 2. The two `set` commits put the new image of page 1 in the WAL and in
+the buffer pool as a dirty frame, not in the file. If the machine lost power
+now, recovery would replay the two records from the WAL.
 
 To capture this yourself, the REPL must stay alive while you run `xxd` in the
 second terminal, as above; `exit` checkpoints and empties the WAL.
@@ -359,9 +362,9 @@ $ checkpoint
 OK wal_bytes=8280->32
 ```
 
-`checkpoint` fsyncs the database file, then writes a new WAL header and
-truncates the file to 32 bytes. The records are gone, but nothing is lost: the
-pages are in the database file.
+`checkpoint` writes the dirty pages of the buffer pool to the database file,
+fsyncs it, then writes a new WAL header and truncates the file to 32 bytes. The
+records are gone, but nothing is lost: the pages are in the database file.
 
 ```bash
 xxd target/wal-demo.db-wal
@@ -413,7 +416,9 @@ $ get c
 ```
 
 Recovery found one valid record, wrote its page into the database file, and
-reset the WAL. `xxd -l 32 target/wal-demo.db-wal` now shows
+reset the WAL. The page of `set c 3` existed only in the WAL and in the killed
+process's buffer pool, so recovery is what brought it back.
+`xxd -l 32 target/wal-demo.db-wal` now shows
 `base_lsn` = `d4 50 ...` = `0x50d4` = 20692 = 16536 + 4156. A clean `exit`
 checkpoints too, so the next start prints no message.
 

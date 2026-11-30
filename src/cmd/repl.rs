@@ -176,6 +176,14 @@ fn response(
             let after = engine.pager().wal().end();
             writeln!(out, "OK wal_bytes={before}->{after}")?;
         }
+        commands::Command::Stats => {
+            let s = engine.pager().pool_stats()?;
+            writeln!(
+                out,
+                "OK hits={} misses={} evictions={} write_backs={}",
+                s.hits, s.misses, s.evictions, s.write_backs
+            )?;
+        }
         commands::Command::Exit => {
             return Ok(true);
         }
@@ -391,6 +399,24 @@ mod tests {
         check_eq(
             &run_line("checkpoint", &mut engine, tree)?.1,
             &"OK wal_bytes=32->32\n",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn stats_counts_pool_hits() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        run_line("set a 1", &mut engine, tree)?;
+        let before = engine.pager().pool_stats()?;
+        run_line("get a", &mut engine, tree)?;
+        let after = engine.pager().pool_stats()?;
+        check_eq(&(after.hits > before.hits), &true)?;
+        check_eq(
+            &run_line("stats", &mut engine, tree)?.1,
+            &format!(
+                "OK hits={} misses={} evictions={} write_backs={}\n",
+                after.hits, after.misses, after.evictions, after.write_backs
+            ),
         )?;
         Ok(())
     }

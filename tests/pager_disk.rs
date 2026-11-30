@@ -508,11 +508,12 @@ fn allocate_returns_consecutive_ids_and_grows_the_file() -> anyhow::Result<()> {
 
 #[test]
 fn allocate_updates_the_header_on_disk() -> anyhow::Result<()> {
-    // No sync and no reopen: the header must already be written to the file.
+    // No reopen (a checkpoint writes back the pool): the header must already be written to the file.
     let (_dir, path) = temp_db()?;
     let mut pager = create(&path, 512)?;
     pager.allocate_page()?;
     pager.allocate_page()?;
+    pager.checkpoint()?; // write-back: dirty frames reach the file at a checkpoint
     let header_page = raw_page(&path, 512, 0)?;
     ensure!(
         raw_checksum_ok(&header_page)?,
@@ -593,6 +594,7 @@ fn write_stamps_the_checksum_into_the_buffer() -> anyhow::Result<()> {
     let mut buf = page_with(512, 1)?;
     write_bytes(&mut buf, 0, &[0xFF; 4])?; // stale checksum
     pager.write_page(PageId::new(1), &mut buf)?;
+    pager.checkpoint()?; // write-back: dirty frames reach the file at a checkpoint
     verify_checksum(&buf)?;
     ensure!(
         raw_page(&path, 512, 1)? == buf,
@@ -678,6 +680,7 @@ fn page_0_can_be_read() -> anyhow::Result<()> {
 fn reading_a_corrupted_page_reports_its_id() -> anyhow::Result<()> {
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 512, 2)?;
+    pager.set_pool_capacity(0)?; // a cached page would hide the corruption
     pager.write_page(PageId::new(2), &mut page_with(512, 7)?)?;
     flip_byte(&path, 1324)?; // byte 300 of page 2
     let mut buf = vec![0u8; 512];
@@ -805,10 +808,11 @@ fn catalog_root_persists_after_reopen() -> anyhow::Result<()> {
 
 #[test]
 fn catalog_root_is_written_to_the_header_on_disk() -> anyhow::Result<()> {
-    // No sync and no reopen: the header must already be written to the file.
+    // No reopen (a checkpoint writes back the pool): the header must already be written to the file.
     let (_dir, path) = temp_db()?;
     let mut pager = create_with_pages(&path, 512, 2)?;
     pager.set_catalog_root(Some(PageId::new(2)))?;
+    pager.checkpoint()?; // write-back: dirty frames reach the file at a checkpoint
     let header_page = raw_page(&path, 512, 0)?;
     ensure!(
         raw_checksum_ok(&header_page)?,

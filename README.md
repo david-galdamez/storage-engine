@@ -8,11 +8,11 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 3 are done: an on-disk pager, a persistent B+Tree
-> behind a `StorageEngine` trait, and a write-ahead log that makes every B+Tree
-> operation atomic and durable across crashes, tested through a REPL. Phase 4
-> (buffer pool) is next. Nothing here is production-ready. The project has no
-> final name yet.
+> **Status:** Phases 0 to 4 are done: an on-disk pager with a buffer pool, a
+> persistent B+Tree behind a `StorageEngine` trait, and a write-ahead log that
+> makes every B+Tree operation atomic and durable across crashes, tested through
+> a REPL. Phase 5 (binary document format) is next. Nothing here is
+> production-ready. The project has no final name yet.
 
 ---
 
@@ -85,10 +85,11 @@ Aggregations (`$match`, `$group`, `$sort`, `$project`, ...) are in scope.
                                                      └──────────────────────────┘
 ```
 
-Today the pager, the B+Tree and the WAL exist. There is no buffer pool yet:
-pages are read straight from the file, and the pages an operation changes stay
-in memory until its WAL record is durable, then they are written to the file
-(ADR 0006).
+Today the pager, the B+Tree, the WAL and the buffer pool exist. The buffer pool
+is a CLOCK page cache with 1024 frames by default. Committed pages stay in it as
+dirty frames and reach the database file when they are evicted or at a
+checkpoint. The pages an operation changes stay in memory until its WAL record
+is durable (ADR 0006, ADR 0007).
 
 The storage engine sits behind a `StorageEngine` trait, so other
 implementations (for example an LSM-Tree) can be tried later.
@@ -101,8 +102,8 @@ implementations (for example an LSM-Tree) can be tried later.
 | 1     | Pager: on-disk file, fixed-size pages, slotted page layout                | Done        |
 | 2     | B+Tree key-value storage engine behind a `StorageEngine` trait            | Done        |
 | 3     | Write-ahead log (WAL) and crash recovery                                  | Done        |
-| 4     | Buffer pool / page cache                                                  | Next        |
-| 5     | Binary document format with in-place field access, UUID `_id`             | Planned     |
+| 4     | Buffer pool / page cache                                                  | Done        |
+| 5     | Binary document format with in-place field access, UUID `_id`             | Next        |
 | 6     | Databases, models (collections), catalog and per-model validation         | Planned     |
 | 7     | Query engine: JSON filters and projections                                | Planned     |
 | 8     | Secondary indexes: single-field, compound, unique                         | Planned     |
@@ -131,6 +132,7 @@ $ delete <key>
 $ scan
 $ verify
 $ checkpoint
+$ stats
 $ exit
 ```
 
@@ -144,6 +146,9 @@ checkpoints too. If the REPL is killed, the next start replays the WAL and
 prints `recovered N operations (M pages) from <path>-wal`. Keep the `-wal` file
 next to its database: deleting it loses the operations not yet checkpointed, and
 the REPL refuses a `-wal` file whose database is missing.
+
+`stats` prints the buffer pool counters since the REPL opened the file:
+`OK hits=N misses=N evictions=N write_backs=N`.
 
 The REPL exists only to check that data is stored correctly. It will be
 replaced by two binaries: a **server** and a **client**.
