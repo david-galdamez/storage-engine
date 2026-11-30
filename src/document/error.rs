@@ -34,4 +34,8 @@ pub enum DocumentError {
     /// Containers are nested deeper than `MAX_DEPTH`.
     #[error("Document nested too deeply")]
     TooDeep,
+    /// The builder was used out of order (value without key, unbalanced
+    /// `end`, key too long...). The text says which rule was broken.
+    #[error("Builder misuse: {0}")]
+    Builder(&'static str),
 }

@@ -9,19 +9,19 @@ use std::cmp::Ordering;
 
 use super::{DocumentError, FORMAT_VERSION, MAX_DEPTH, MAX_DOCUMENT_SIZE, Uuid};
 
-const HEADER: usize = 8;
-const ENTRY: usize = 15;
+pub(super) const HEADER: usize = 8;
+pub(super) const ENTRY: usize = 15;
 
-const TAG_NULL: u8 = 0;
-const TAG_BOOL: u8 = 1;
-const TAG_INT64: u8 = 2;
-const TAG_FLOAT64: u8 = 3;
-const TAG_STRING: u8 = 4;
-const TAG_BINARY: u8 = 5;
-const TAG_ARRAY: u8 = 6;
-const TAG_OBJECT: u8 = 7;
-const TAG_UUID: u8 = 8;
-const TAG_DATETIME: u8 = 9;
+pub(super) const TAG_NULL: u8 = 0;
+pub(super) const TAG_BOOL: u8 = 1;
+pub(super) const TAG_INT64: u8 = 2;
+pub(super) const TAG_FLOAT64: u8 = 3;
+pub(super) const TAG_STRING: u8 = 4;
+pub(super) const TAG_BINARY: u8 = 5;
+pub(super) const TAG_ARRAY: u8 = 6;
+pub(super) const TAG_OBJECT: u8 = 7;
+pub(super) const TAG_UUID: u8 = 8;
+pub(super) const TAG_DATETIME: u8 = 9;
 
 fn u16_at(b: &[u8], off: usize) -> Option<u16> {
     let bytes = b.get(off..off.checked_add(2)?)?;
