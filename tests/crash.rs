@@ -36,6 +36,8 @@
 mod db;
 #[path = "support/lookup.rs"]
 mod lookup;
+#[path = "support/pages.rs"]
+mod pages;
 #[path = "support/shape.rs"]
 mod shape;
 
@@ -47,6 +49,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use db::{PAGE_SIZE, new_pager, page_size, temp_db};
 use lookup::{ensure_missing, ensure_value, get};
+use pages::{overlay, page_at, torn};
 use shape::{height, numbered_entries};
 use storage_engine_rs::storage::btree::error::BTreeError;
 use storage_engine_rs::storage::btree::overflow::overflow_capacity;
@@ -396,38 +399,6 @@ impl Fixture {
 
 fn cut(bytes: &[u8], len: usize) -> Result<&[u8]> {
     bytes.get(..len).context("cut past the end")
-}
-
-/// Page `id` of `db`, or zeros when the file does not reach it.
-fn page_at(db: &[u8], id: PageId) -> Result<Vec<u8>> {
-    let start = usize::try_from(id.offset(page_size()?))?;
-    let end = start.checked_add(PAGE_SIZE).context("overflow")?;
-    Ok(db
-        .get(start..end)
-        .map_or_else(|| vec![0; PAGE_SIZE], <[u8]>::to_vec))
-}
-
-/// Writes `bytes` as page `id`, growing the file with zeros like a `pwrite`
-/// past the end.
-fn overlay(db: &mut Vec<u8>, id: PageId, bytes: &[u8]) -> Result<()> {
-    let start = usize::try_from(id.offset(page_size()?))?;
-    let end = start.checked_add(PAGE_SIZE).context("overflow")?;
-    if db.len() < end {
-        db.resize(end, 0);
-    }
-    db.get_mut(start..end)
-        .context("page range")?
-        .copy_from_slice(bytes);
-    Ok(())
-}
-
-/// A page torn at `point`: the first bytes of `new` and the rest of `old`, or
-/// the reverse. `None` when the result equals one of them (it would be valid).
-fn torn(old: &[u8], new: &[u8], new_first: bool, point: usize) -> Result<Option<Vec<u8>>> {
-    let (head, tail) = if new_first { (new, old) } else { (old, new) };
-    let mut out = head.get(..point).context("point")?.to_vec();
-    out.extend_from_slice(tail.get(point..).context("point")?);
-    Ok((out != old && out != new).then_some(out))
 }
 
 /// Every way a page write is torn in these tests: which half is new, and where.
