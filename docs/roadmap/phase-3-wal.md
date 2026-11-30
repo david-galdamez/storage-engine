@@ -55,7 +55,7 @@ See [AGENTS.md](../../AGENTS.md) sections 3 and 4.
 | 4   | Logged writes        | `Pager::atomic`, autocommit, read-your-writes, deferred growth, page LSN, commit, `Poisoned` | Ch. 5 Steal and Force Policies                     | Done   |
 | 5   | Checkpoint           | `checkpoint()`, `sync()` delegates, threshold, `set_sync_mode`, best-effort `Drop`           | Ch. 5 Checkpoints                                  | Done   |
 | 6   | Atomic B+Tree ops    | Wrap `BTree::create`, `put`, `delete` in `pager.atomic`; ADR 0005 amendment 5 accepted       | Ch. 5; Ch. 4 Propagating Splits and Merges         | Done   |
-| 7   | Crash tests          | WAL cut at every byte, partial and torn page applies, `verify_file` clean after each case    | Ch. 5 Recovery                                     | To do  |
+| 7   | Crash tests          | WAL cut at every byte, partial and torn page applies, `verify_file` clean after each case    | Ch. 5 Recovery                                     | Done   |
 | 8   | Crash property test  | Random put/delete and a random crash point against a `BTreeMap` model                        | —                                                  | To do  |
 | 9   | REPL                 | "recovered N operations" message on open, `checkpoint` command, demo removes `-wal`          | —                                                  | To do  |
 | 10  | Docs                 | README roadmap, AGENTS.md section 9, inspect guide WAL section, ADR 0006 accepted             | —                                                  | To do  |
@@ -76,4 +76,8 @@ One commit per step on `feat/wal`.
 - Recovery reads the whole WAL into memory, bounded by the checkpoint
   threshold.
 - The WAL header write is assumed atomic (one sector).
+- A crash in `Pager::create` after the WAL file is created but before its
+  header is durable leaves a WAL shorter than 32 bytes. `open` refuses it with
+  `WalError::CorruptHeader` until the `-wal` file is removed by hand. Nothing
+  committed is lost: the database has no operations yet.
 - Dirty-page copies are owned `Vec<u8>` until the buffer pool (Phase 4).
