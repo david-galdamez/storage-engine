@@ -20,6 +20,10 @@ pub enum Command {
     Get { key: String },
     /// Store a value under a key
     Set { key: String, value: String },
+    /// Insert a JSON object as a new document and print its generated _id
+    Insert { json: String },
+    /// Print the document with the given _id
+    Find { id: String },
     /// Remove a key
     Delete { key: String },
     /// Print every key and value in key order

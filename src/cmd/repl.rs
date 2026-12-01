@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
+use storage_engine_rs::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, json};
 use storage_engine_rs::storage::{
     btree::{BTree, BTreeEngine, error::BTreeError, verify_file},
     engine::{Direction, EngineCursor, StorageEngine},
@@ -30,6 +31,8 @@ pub enum ReplError {
     Pager(#[from] PagerError),
     #[error("Engine error: {0}")]
     Engine(#[from] BTreeError),
+    #[error("Document error: {0}")]
+    Document(#[from] DocumentError),
     #[error("Not a REPL database: the tree root is not page 1")]
     NotAReplDatabase,
     #[error("found {wal} without {db}: remove it to start a new database", wal = .wal.display(), db = .db.display())]
@@ -100,6 +103,15 @@ pub fn run(path: &Path) -> ReplResult<()> {
         writeln!(std::io::stdout(), "{message}")?;
     }
     while let Some(line) = read_line()? {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "{err}")?;
+                out.flush()?;
+                continue;
+            }
+        };
         let line = line.trim();
 
         if line.is_empty() {
@@ -126,12 +138,31 @@ fn response(
     tree: BTree,
     out: &mut impl Write,
 ) -> ReplResult<bool> {
+    // Raw path: `insert { ... }` keeps the JSON text intact, unlike shlex.
+    if let Some(rest) = line
+        .strip_prefix("insert")
+        .filter(|r| r.starts_with(char::is_whitespace))
+        && rest.trim_start().starts_with('{')
+    {
+        insert(rest.trim(), engine, tree, out)?;
+        return Ok(false);
+    }
     let args = shlex::split(line).ok_or(ReplError::Input(String::from("Invalid quoting")))?;
     let cli = commands::Cmd::try_parse_from(args)?;
     match cli.command {
         commands::Command::Set { key, value } => {
             engine.put(tree, key.as_bytes(), value.as_bytes())?;
             writeln!(out, "OK")?;
+        }
+        commands::Command::Insert { json } => insert(&json, engine, tree, out)?,
+        commands::Command::Find { id } => {
+            let id: Uuid = id.parse()?;
+            let mut buf = Vec::new();
+            if engine.get(tree, id.as_bytes(), &mut buf)? {
+                writeln!(out, "{}", DocumentRef::parse(&buf)?)?;
+            } else {
+                writeln!(out, "(nil)")?;
+            }
         }
         commands::Command::Delete { key } => {
             let message = if engine.delete(tree, key.as_bytes())? {
@@ -154,12 +185,16 @@ fn response(
                 engine.scan(tree, Bound::Unbounded, Bound::Unbounded, Direction::Forward)?;
             let mut value = Vec::new();
             while let Some(key) = cursor.next_entry(Some(&mut value))? {
-                writeln!(
-                    out,
-                    "{} : {}",
-                    String::from_utf8_lossy(key),
-                    String::from_utf8_lossy(&value)
-                )?;
+                if let Some((id, doc)) = as_document(key, &value) {
+                    writeln!(out, "{id} : {doc}")?;
+                } else {
+                    writeln!(
+                        out,
+                        "{} : {}",
+                        String::from_utf8_lossy(key),
+                        String::from_utf8_lossy(&value)
+                    )?;
+                }
             }
         }
         commands::Command::Verify => {
@@ -192,15 +227,43 @@ fn response(
     Ok(false)
 }
 
-/// Reads one line from stdin. Returns `None` at end of input.
-fn read_line() -> ReplResult<Option<String>> {
+/// Inserts `json` as a new document and prints its generated `_id`.
+fn insert(
+    json: &str,
+    engine: &mut BTreeEngine,
+    tree: BTree,
+    out: &mut impl Write,
+) -> ReplResult<()> {
+    let id = Uuid::now_v7()?;
+    let mut buf = Vec::new();
+    let mut b = DocumentBuilder::new(&mut buf);
+    b.key("_id")?;
+    b.uuid(id)?;
+    json::parse_into(json, &mut b)?;
+    b.finish()?;
+    engine.put(tree, id.as_bytes(), &buf)?;
+    writeln!(out, "{id}")?;
+    Ok(())
+}
+
+/// Views a 16-byte key with a valid document value as `(id, document)`.
+fn as_document<'a>(key: &[u8], value: &'a [u8]) -> Option<(Uuid, DocumentRef<'a>)> {
+    let id = Uuid::from_bytes(<[u8; 16]>::try_from(key).ok()?);
+    Some((id, DocumentRef::parse(value).ok()?))
+}
+
+/// Reads one line from stdin. Returns `None` at end of input; a line that is
+/// not valid UTF-8 comes back as an inner error so the REPL can go on.
+fn read_line() -> ReplResult<Option<ReplResult<String>>> {
     write!(std::io::stdout(), "$ ")?;
     std::io::stdout().flush()?;
-    let mut buffer = String::new();
-    if std::io::stdin().lock().read_line(&mut buffer)? == 0 {
+    let mut buffer = Vec::new();
+    if std::io::stdin().lock().read_until(b'\n', &mut buffer)? == 0 {
         return Ok(None);
     }
-    Ok(Some(buffer))
+    Ok(Some(String::from_utf8(buffer).map_err(|_| {
+        ReplError::Input(String::from("line is not valid UTF-8"))
+    })))
 }
 
 #[cfg(test)]
@@ -232,6 +295,110 @@ mod tests {
         let quit = response(line, engine, tree, &mut out)?;
         let text = String::from_utf8(out).map_err(|e| ReplError::Input(e.to_string()))?;
         Ok((quit, text))
+    }
+
+    fn inserted_id(line: &str, engine: &mut BTreeEngine, tree: BTree) -> ReplResult<String> {
+        Ok(run_line(line, engine, tree)?.1.trim().to_owned())
+    }
+
+    fn is_err<T>(r: &ReplResult<T>, f: impl Fn(&ReplError) -> bool) -> bool {
+        r.as_ref().err().is_some_and(f)
+    }
+
+    #[test]
+    fn insert_then_find() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        let id = inserted_id("insert '{\"a\":1}'", &mut engine, tree)?;
+        check_eq(
+            &run_line(&format!("find {id}"), &mut engine, tree)?.1,
+            &format!("{{\"_id\":{{\"$uuid\":\"{id}\"}},\"a\":1}}\n"),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn insert_unquoted_json() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        let id = inserted_id("insert { \"foo\" : \"a b\" }", &mut engine, tree)?;
+        check_eq(
+            &run_line(&format!("find {id}"), &mut engine, tree)?.1,
+            &format!("{{\"_id\":{{\"$uuid\":\"{id}\"}},\"foo\":\"a b\"}}\n"),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn insert_with_user_id_fails() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        let r = run_line("insert '{\"_id\":1}'", &mut engine, tree);
+        check_eq(
+            &is_err(&r, |e| {
+                matches!(e, ReplError::Document(DocumentError::DuplicateKey))
+            }),
+            &true,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn insert_bad_json_fails() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        for line in ["insert '{'", "insert '[1]'"] {
+            let r = run_line(line, &mut engine, tree);
+            check_eq(
+                &is_err(&r, |e| {
+                    matches!(e, ReplError::Document(DocumentError::Json(_)))
+                }),
+                &true,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn find_unknown_and_malformed_id() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        check_eq(
+            &run_line(
+                "find 00000000-0000-7000-8000-000000000000",
+                &mut engine,
+                tree,
+            )?
+            .1,
+            &"(nil)\n",
+        )?;
+        let r = run_line("find nope", &mut engine, tree);
+        check_eq(
+            &is_err(&r, |e| {
+                matches!(e, ReplError::Document(DocumentError::BadUuid))
+            }),
+            &true,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn scan_prints_documents_as_json() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        run_line("set k v", &mut engine, tree)?;
+        let id = inserted_id("insert '{\"a\":1}'", &mut engine, tree)?;
+        let text = run_line("scan", &mut engine, tree)?.1;
+        let doc = format!("{id} : {{\"_id\":{{\"$uuid\":\"{id}\"}},\"a\":1}}\n");
+        check_eq(&text.contains("k : v\n"), &true)?;
+        check_eq(&text.contains(&doc), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn large_document_uses_overflow() -> ReplResult<()> {
+        let (_dir, mut engine, tree) = open_temp()?;
+        let big = "x".repeat(10_000);
+        let id = inserted_id(&format!("insert '{{\"s\":\"{big}\"}}'"), &mut engine, tree)?;
+        let found = run_line(&format!("find {id}"), &mut engine, tree)?.1;
+        check_eq(&found.contains(&big), &true)?;
+        let v = run_line("verify", &mut engine, tree)?.1;
+        check_eq(&v.contains("overflow_pages=0"), &false)?;
+        Ok(())
     }
 
     #[test]

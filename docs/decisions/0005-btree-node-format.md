@@ -106,6 +106,12 @@ An internal node has N keys and N + 1 children.
 a format version bump, once the document format (Phase 5) shows whether it
 helps.
 
+**Note (Phase 5, 2026-11-30, ADR 0008): option kept open, not implemented.**
+The document format puts its entry table at the front of the document, so a
+future inline prefix of a few hundred bytes would reach the table and let a
+lookup find a field's offset without reading the overflow chain. Phase 5 does
+not change this ADR: the whole value still goes out of line.
+
 ### 6. Size limits
 
 A split must always produce two nodes that fit, and an internal node must keep

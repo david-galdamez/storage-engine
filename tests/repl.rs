@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
-fn run_repl(db: &std::path::Path, input: &str) -> anyhow::Result<String> {
+fn run_repl(db: &std::path::Path, input: impl AsRef<[u8]>) -> anyhow::Result<String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
         .arg(db)
         .stdin(Stdio::piped())
@@ -13,7 +13,7 @@ fn run_repl(db: &std::path::Path, input: &str) -> anyhow::Result<String> {
         .stdin
         .take()
         .ok_or_else(|| anyhow::anyhow!("no stdin"))?
-        .write_all(input.as_bytes())?;
+        .write_all(input.as_ref())?;
     let output = child.wait_with_output()?;
     anyhow::ensure!(
         output.status.success(),
@@ -89,5 +89,37 @@ fn clean_exit_prints_no_recovery() -> anyhow::Result<()> {
     run_repl(&db, "set a 1\nexit\n")?;
     let out = run_repl(&db, "get a\n")?;
     anyhow::ensure!(!out.contains("recovered"), "unexpected output: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn inserted_document_survives_restart() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let out = run_repl(&db, "insert '{\"name\":\"ada\"}'\nexit\n")?;
+    // Output is "$ <uuid>\n"; the uuid is the 36-char token after the prompt.
+    let id = out
+        .lines()
+        .flat_map(str::split_whitespace)
+        .find(|t| t.len() == 36 && t.contains('-'))
+        .ok_or_else(|| anyhow::anyhow!("no uuid in {out:?}"))?;
+    let out = run_repl(&db, format!("find {id}\n"))?;
+    anyhow::ensure!(
+        out.contains("\"name\":\"ada\""),
+        "unexpected output: {out:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_utf8_line_is_an_error_not_fatal() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let out = run_repl(&db, b"set x \xa8\nset a 1\nget a\n")?;
+    anyhow::ensure!(
+        out.contains("not valid UTF-8"),
+        "unexpected output: {out:?}"
+    );
+    anyhow::ensure!(out.contains("$ 1\n"), "repl did not go on: {out:?}");
     Ok(())
 }
