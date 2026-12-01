@@ -27,10 +27,10 @@ fn run_repl(db: &std::path::Path, input: impl AsRef<[u8]>) -> anyhow::Result<Str
 fn data_survives_restart_and_eof_ends_repl() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("repl.db");
-    run_repl(&db, "set a 1\nexit\n")?;
+    run_repl(&db, "create-model m\ninsert m '{\"a\":1}'\nexit\n")?;
     // No `exit`: the process must end on EOF.
-    let out = run_repl(&db, "get a\n")?;
-    anyhow::ensure!(out.contains("$ 1\n"), "unexpected output: {out:?}");
+    let out = run_repl(&db, "scan m\n")?;
+    anyhow::ensure!(out.contains("\"a\":1"), "unexpected output: {out:?}");
     Ok(())
 }
 
@@ -51,13 +51,17 @@ fn killed_repl_recovers_on_next_start() -> anyhow::Result<()> {
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
-    stdin.write_all(b"set a 1\nset b 2\n")?;
+    stdin.write_all(b"create-model m\ninsert m {\"a\":1}\n")?;
     stdin.flush()?;
 
     // Stdin stays open, so read until both replies arrived (prompts have no newline).
     let mut seen = String::new();
     let mut chunk = [0u8; 256];
-    while seen.matches("OK\n").count() < 2 {
+    while !(seen.contains("OK\n")
+        && seen
+            .lines()
+            .any(|l| l.contains('-') && l.trim_start_matches("$ ").len() == 36))
+    {
         let n = stdout.read(&mut chunk)?;
         anyhow::ensure!(n != 0, "repl closed stdout early: {seen:?}");
         seen.push_str(&String::from_utf8_lossy(chunk.get(..n).unwrap_or_default()));
@@ -72,13 +76,12 @@ fn killed_repl_recovers_on_next_start() -> anyhow::Result<()> {
         "wal should hold the operations, len {wal_len}"
     );
 
-    let out = run_repl(&db, "get a\nget b\n")?;
+    let out = run_repl(&db, "scan m\n")?;
     anyhow::ensure!(
         out.starts_with("recovered 2 operations"),
         "unexpected output: {out:?}"
     );
-    anyhow::ensure!(out.contains("$ 1\n"), "missing a: {out:?}");
-    anyhow::ensure!(out.contains("$ 2\n"), "missing b: {out:?}");
+    anyhow::ensure!(out.contains("\"a\":1"), "missing document: {out:?}");
     Ok(())
 }
 
@@ -86,8 +89,8 @@ fn killed_repl_recovers_on_next_start() -> anyhow::Result<()> {
 fn clean_exit_prints_no_recovery() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("repl.db");
-    run_repl(&db, "set a 1\nexit\n")?;
-    let out = run_repl(&db, "get a\n")?;
+    run_repl(&db, "create-model m\ninsert m {\"a\":1}\nexit\n")?;
+    let out = run_repl(&db, "scan m\n")?;
     anyhow::ensure!(!out.contains("recovered"), "unexpected output: {out:?}");
     Ok(())
 }
@@ -96,14 +99,17 @@ fn clean_exit_prints_no_recovery() -> anyhow::Result<()> {
 fn inserted_document_survives_restart() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("repl.db");
-    let out = run_repl(&db, "insert '{\"name\":\"ada\"}'\nexit\n")?;
+    let out = run_repl(
+        &db,
+        "create-model people\ninsert people '{\"name\":\"ada\"}'\nexit\n",
+    )?;
     // Output is "$ <uuid>\n"; the uuid is the 36-char token after the prompt.
     let id = out
         .lines()
         .flat_map(str::split_whitespace)
         .find(|t| t.len() == 36 && t.contains('-'))
         .ok_or_else(|| anyhow::anyhow!("no uuid in {out:?}"))?;
-    let out = run_repl(&db, format!("find {id}\n"))?;
+    let out = run_repl(&db, format!("find people {id}\n"))?;
     anyhow::ensure!(
         out.contains("\"name\":\"ada\""),
         "unexpected output: {out:?}"
@@ -115,11 +121,11 @@ fn inserted_document_survives_restart() -> anyhow::Result<()> {
 fn invalid_utf8_line_is_an_error_not_fatal() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("repl.db");
-    let out = run_repl(&db, b"set x \xa8\nset a 1\nget a\n")?;
+    let out = run_repl(&db, b"insert m \xa8\ncreate-model m\nmodels\n")?;
     anyhow::ensure!(
         out.contains("not valid UTF-8"),
         "unexpected output: {out:?}"
     );
-    anyhow::ensure!(out.contains("$ 1\n"), "repl did not go on: {out:?}");
+    anyhow::ensure!(out.contains("$ m\n"), "repl did not go on: {out:?}");
     Ok(())
 }

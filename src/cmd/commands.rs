@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 
-/// Program for a key - value database
+/// Program for a document database
 #[derive(Parser, Debug)]
 #[command(
     no_binary_name = true,
@@ -16,19 +16,30 @@ pub struct Cmd {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Print the value stored under a key
-    Get { key: String },
-    /// Store a value under a key
-    Set { key: String, value: String },
-    /// Insert a JSON object as a new document and print its generated _id
-    Insert { json: String },
+    /// Create a model, optionally with a validation schema (JSON object)
+    CreateModel {
+        name: String,
+        schema: Option<String>,
+    },
+    /// Drop a model and all its documents
+    DropModel { name: String },
+    /// List the models with their schemas
+    Models,
+    /// Insert a JSON object into a model and print its generated _id
+    Insert { model: String, json: String },
+    /// Replace the document with the given _id by a new JSON object
+    Replace {
+        model: String,
+        id: String,
+        json: String,
+    },
     /// Print the document with the given _id
-    Find { id: String },
-    /// Remove a key
-    Delete { key: String },
-    /// Print every key and value in key order
-    Scan,
-    /// Check the B+Tree invariants and page accounting of the database file
+    Find { model: String, id: String },
+    /// Remove the document with the given _id
+    Delete { model: String, id: String },
+    /// Print every document of a model in _id order
+    Scan { model: String },
+    /// Check the catalog and every model tree, and the page accounting
     Verify,
     /// Write every logged operation to the database file and empty the WAL
     Checkpoint,
