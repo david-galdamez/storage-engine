@@ -344,6 +344,9 @@ is Phase 8.
   uniqueness comes from 74 random bits.
 - `_id` is stored twice (key and document). Phase 6 validation must keep them
   equal.
+  Amendment (2026-12-01, ADR 0010 and ADR 0011): resolved in Phase 6.
+  `put_document` checks `doc.id() == Some(key)` on insert and replace and
+  returns `IdMismatch` otherwise.
 - JSON integers beyond `i64` become a lossy `f64`. Extended JSON is output
   only. Quoting JSON for `shlex` in the REPL is awkward.
 - Putting the entry table at the front only keeps the ADR 0005 inline-prefix

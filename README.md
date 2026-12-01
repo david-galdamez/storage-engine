@@ -12,7 +12,8 @@ eventually vector tables for similarity search.
 > persistent B+Tree behind a `StorageEngine` trait, a write-ahead log that
 > makes every B+Tree operation atomic and durable across crashes, and a binary
 > document format with a UUID v7 `_id` and JSON input and output, tested through
-> a REPL. Nothing here is production-ready. The project has no final name yet.
+> a REPL. Phase 6 (catalog, models, validation) is in progress. Nothing here is
+> production-ready. The project has no final name yet.
 
 ---
 
@@ -107,7 +108,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 3     | Write-ahead log (WAL) and crash recovery                                  | Done        |
 | 4     | Buffer pool / page cache                                                  | Done        |
 | 5     | Binary document format with in-place field access, UUID `_id`             | Done        |
-| 6     | Databases, models (collections), catalog and per-model validation         | Planned     |
+| 6     | Databases, models (collections), catalog and per-model validation         | In progress |
 | 7     | Query engine: JSON filters and projections                                | Planned     |
 | 8     | Secondary indexes: single-field, compound, unique                         | Planned     |
 | 9     | ACID transactions (concurrency control: MVCC vs. locking, to be decided)  | Planned     |

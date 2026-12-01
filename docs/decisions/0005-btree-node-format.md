@@ -533,3 +533,35 @@ Since step 6:
   the old overflow chain failed had already taken effect.
 - Amendment 4: `verify_file` can still report leaked pages, but only from
   files written before Phase 3 or from bugs, not from crashes.
+
+## Amendment 6 (2026-12-01): destroying a tree
+
+- Status: proposed (Phase 6, step 0, 2026-12-01)
+
+ADR 0010 gives each model its own tree, so dropping a model must free every
+page of a tree. Phase 6, step 1 adds `BTree::destroy(self, &mut Pager)`. The
+node format, the file header and the `StorageEngine` trait do not change.
+
+- `destroy` runs inside `pager.atomic` (amendment 5), so it is one logged
+  operation: all the pages are freed or none are. The WAL record holds the
+  full image of every freed page, so memory is about the size of the tree and
+  a tree of more than about 4 GiB fails with `WalError::RecordTooLarge`.
+  Chunked freeing is a follow-up (ADR 0010).
+- Walk: post-order, reusing the `tree::Path` breadcrumbs (bounded by
+  `MAX_TREE_HEIGHT`, no heap allocation for the path). At a leaf, it frees
+  each overflow chain with `overflow::free_chain` (through the
+  `overflow_chain` helper), then frees the leaf. Going back up, it re-reads
+  the parent from the breadcrumbs, takes the next child, and frees the
+  internal node after its last child. The root is freed too.
+- Order of frees: a page is freed only after everything below it, and
+  `destroy` never reads a page after freeing it. A corrupt child makes the
+  operation fail, and the abort frees nothing.
+- Invariant 7 ("every overflow page belongs to exactly one leaf cell") still
+  holds: a chain is freed together with the leaf cell that owns it, and the
+  atomic operation means a crash leaves either the whole tree or none of it.
+  After `destroy`, `verify_file` over the remaining trees accounts for every
+  page: the freed pages are on the free list.
+- Consequence realized: the Consequences item "the catalog tree (Phase 6)
+  stores the other trees' root ids, and the file header points to the
+  catalog" now has an implementation (ADR 0010: `catalog_root` is the catalog
+  tree, one descriptor per model).
