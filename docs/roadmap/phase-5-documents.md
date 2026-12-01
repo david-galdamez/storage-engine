@@ -73,8 +73,8 @@ See [AGENTS.md](../../AGENTS.md) sections 3 and 4.
 | 2  | Reader               | `document/reader.rs`: `DocumentRef::parse`, `ObjectRef`/`ArrayRef` (`get`, `len`, `iter`), `Value<'a>`, `get_path`, `id`; `tests/document_reader.rs` (hand-written byte fixtures, every rejection rule, proptest on random bytes and byte-flip mutations) | Ch. 3 Strings and Variable-size Data; Slotted Pages | Done |
 | 3  | Builder              | `document/builder.rs`; `tests/document_builder.rs` (model to builder to parse to read round trip, golden bytes against the step 2 fixture, misuse errors, duplicate key, size and depth limits) | Ch. 3 Bit-Packed Data | Done |
 | 4  | JSON in and out      | `document/json.rs` (input through `serde_json`, ADR 0009; `serde` and `serde_json` added to `Cargo.toml`), `Display` for `DocumentRef`; unit tests (escapes, surrogates, int vs float, depth, trailing garbage), proptest model to JSON to document, parser never panics | —                                              | Done |
-| 5  | REPL                 | `Insert { json }` and `Find { id }` in `src/cmd/commands.rs` and `repl.rs`; `scan` prints `<uuid> : <json>` for 16-byte keys with a valid document; tests including a large document in overflow and `tests/repl.rs` restart | Ch. 4 Overflow Pages | Todo |
-| 6  | Docs                 | ADR 0008 and ADR 0009 accepted, roadmap statuses and known limits, README (status, REPL commands, types table), AGENTS.md section 9 rows (document format; JSON input: serde_json visitor, ADR 0009) | —                                              | Todo      |
+| 5  | REPL                 | `Insert { json }` and `Find { id }` in `src/cmd/commands.rs` and `repl.rs`; `scan` prints `<uuid> : <json>` for 16-byte keys with a valid document; tests including a large document in overflow and `tests/repl.rs` restart | Ch. 4 Overflow Pages | Done |
+| 6  | Docs                 | ADR 0008 and ADR 0009 accepted, roadmap statuses and known limits, README (status, REPL commands, types table), AGENTS.md section 9 rows (document format; JSON input: serde_json visitor, ADR 0009) | —                                              | Done      |
 
 One commit per step on `feat/documents`.
 
@@ -95,8 +95,11 @@ One commit per step on `feat/documents`.
 - `_id` is stored twice (key and document); Phase 6 validation must keep them
   equal.
 - JSON integers beyond `i64` become a lossy `f64`; extended JSON is output
-  only; quoting JSON for `shlex` in the REPL is awkward.
+  only. The REPL `insert` takes the rest of the line as raw JSON when it starts
+  with `{`, so no quoting is needed; `insert '{...}'` also works.
 - `-0` parses as the float `-0.0`, not as the integer `0`.
 - JSON syntax errors report line and column from `serde_json` (ADR 0009).
 - The table-first layout only keeps the ADR 0005 inline prefix option open.
 - One REPL tree holds `set`/`get` keys and documents until the Phase 6 catalog.
+  `scan` prints an entry as a document when its key is 16 bytes and its value
+  parses.

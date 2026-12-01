@@ -8,11 +8,11 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 4 are done: an on-disk pager with a buffer pool, a
-> persistent B+Tree behind a `StorageEngine` trait, and a write-ahead log that
-> makes every B+Tree operation atomic and durable across crashes, tested through
-> a REPL. Phase 5 (binary document format) is in progress. Nothing here is
-> production-ready. The project has no final name yet.
+> **Status:** Phases 0 to 5 are done: an on-disk pager with a buffer pool, a
+> persistent B+Tree behind a `StorageEngine` trait, a write-ahead log that
+> makes every B+Tree operation atomic and durable across crashes, and a binary
+> document format with a UUID v7 `_id` and JSON input and output, tested through
+> a REPL. Nothing here is production-ready. The project has no final name yet.
 
 ---
 
@@ -42,18 +42,21 @@ Server
 
 ### Document types
 
-| Type      | Description                         |
-|-----------|-------------------------------------|
-| `string`  | UTF-8 text                          |
-| `int64`   | 64-bit signed integer               |
-| `float64` | 64-bit IEEE 754 floating point      |
-| `bool`    | `true` / `false`                    |
-| `null`    | Absence of value                    |
-| `array`   | Ordered list of values              |
-| `object`  | Nested document                     |
-| `binary`  | Raw bytes                           |
-| `date`    | Timestamp                           |
-| `uuid`    | 128-bit identifier (used for `_id`) |
+| Type       | Description                          | JSON output                          |
+|------------|--------------------------------------|--------------------------------------|
+| `null`     | Absence of value                     | `null`                               |
+| `bool`     | `true` / `false`                     | `true` / `false`                     |
+| `int64`    | 64-bit signed integer                | number                               |
+| `float64`  | 64-bit IEEE 754 floating point       | number; non-finite as `{"$float":"NaN"}`, `"Infinity"` or `"-Infinity"` |
+| `string`   | UTF-8 text                           | string                               |
+| `binary`   | Raw bytes                            | `{"$binary":"<hex>"}`                |
+| `array`    | Ordered list of values               | array                                |
+| `object`   | Nested document                      | object                               |
+| `uuid`     | 128-bit identifier (used for `_id`)  | `{"$uuid":"..."}`                    |
+| `datetime` | `i64` ms since the Unix epoch        | `{"$date":ms}`                       |
+
+JSON input numbers become `int64` when they fit, else `float64`. The extended
+forms (`$uuid`, `$binary`, `$date`, `$float`) are output only.
 
 ### Queries
 
@@ -103,7 +106,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 2     | B+Tree key-value storage engine behind a `StorageEngine` trait            | Done        |
 | 3     | Write-ahead log (WAL) and crash recovery                                  | Done        |
 | 4     | Buffer pool / page cache                                                  | Done        |
-| 5     | Binary document format with in-place field access, UUID `_id`             | In progress |
+| 5     | Binary document format with in-place field access, UUID `_id`             | Done        |
 | 6     | Databases, models (collections), catalog and per-model validation         | Planned     |
 | 7     | Query engine: JSON filters and projections                                | Planned     |
 | 8     | Secondary indexes: single-field, compound, unique                         | Planned     |
@@ -129,12 +132,20 @@ between runs:
 $ set <key> <value>
 $ get <key>
 $ delete <key>
+$ insert <json>
+$ find <uuid>
 $ scan
 $ verify
 $ checkpoint
 $ stats
 $ exit
 ```
+
+`insert <json>` stores a JSON object as a new document under a generated UUID v7
+`_id` and prints that `_id`. When the JSON starts with `{`, the rest of the line
+is taken as raw JSON, so `insert {"a": 1}` needs no quoting; `insert '{...}'`
+also works. `find <uuid>` prints the document as JSON, or `(nil)`. `scan` prints
+an entry whose key is a UUID and whose value is a document as `<uuid> : <json>`.
 
 `verify` checks the tree invariants that can be read from the file and that
 each page of the file is in the tree or on the free list. It prints `OK height=.. entries=.. node_pages=.. overflow_pages=..`.

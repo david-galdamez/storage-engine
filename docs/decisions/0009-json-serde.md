@@ -1,6 +1,6 @@
 # 0009. JSON input through serde_json
 
-- Status: proposed
+- Status: accepted (Phase 5, step 6, 2026-12-01)
 - Date: 2026-11-30
 
 ## Context

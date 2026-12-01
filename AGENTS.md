@@ -201,6 +201,8 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | WAL and recovery | Separate `<db>-wal` file, one record of full page images per operation (`Pager::atomic`; B+Tree `create`/`put`/`delete` are one operation each), redo only, no-steal/no-force, `lsn = base_lsn + WAL offset`, checkpoint past 4 MiB, on `sync()`, after recovery and on drop (ADR 0006, ADR 0005 amendment 5) |
 | REPL storage | REPL data in a B+Tree file (`repl.db` by default), tree fixed at page 1 until the catalog (Phase 6); in-memory store removed; writes are durable through the WAL (no checkpoint per write), `checkpoint` command, recovery reported on open, a `-wal` without its database is refused (`StaleWal`) |
 | Buffer pool | CLOCK page cache inside the pager, 1024 frames by default (`set_pool_capacity`, 0 = no cache), copy-out reads, committed pages written back on eviction or checkpoint, uncommitted pages stay in the op map (no-steal), `RefCell` until Phase 9 (ADR 0007) |
+| Document format | Version byte + container (u32 len, u32 count, 15-byte entries, key area, value area), keys sorted, LE except UUID, 10 types, 16 MiB / depth 100 limits, eager parse then borrowed reads; `_id` UUID v7 as the 16-byte B+Tree key and inside the document (ADR 0008) |
+| JSON input | serde_json streaming visitor into DocumentBuilder, no tree; hand-written output with $uuid/$binary/$date/$float (ADR 0009) |
 | Platforms | Target: Linux, macOS and Windows. Today the code is unix-only (`std::os::unix::fs::FileExt` in the pager and WAL; CI runs on Ubuntu only). New code must not add platform-specific code without a `shortcut:` comment and an entry in the cross-platform open decision below |
 
 ## 10. Open decisions

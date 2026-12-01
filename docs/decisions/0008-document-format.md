@@ -1,6 +1,6 @@
 # 0008. Document binary format
 
-- Status: proposed (Phase 5, step 0, 2026-11-30)
+- Status: accepted (Phase 5, step 6, 2026-12-01)
 - Date: 2026-11-30
 
 ## Context
