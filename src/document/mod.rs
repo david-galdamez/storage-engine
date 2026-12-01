@@ -5,6 +5,7 @@
 
 pub mod builder;
 pub mod error;
+pub mod json;
 pub mod reader;
 pub mod uuid;
 

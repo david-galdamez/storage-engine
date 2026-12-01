@@ -38,4 +38,7 @@ pub enum DocumentError {
     /// `end`, key too long...). The text says which rule was broken.
     #[error("Builder misuse: {0}")]
     Builder(&'static str),
+    /// The JSON text is not valid input (syntax, EOF, or a non-object root).
+    #[error("Invalid JSON: {0}")]
+    Json(#[source] serde_json::Error),
 }
