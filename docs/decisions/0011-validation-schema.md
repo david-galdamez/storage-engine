@@ -1,6 +1,6 @@
 # 0011. Validation schema
 
-- Status: proposed (Phase 6, step 0, 2026-12-01)
+- Status: accepted (Phase 6, step 11, 2026-12-01)
 - Date: 2026-12-01
 
 ## Context

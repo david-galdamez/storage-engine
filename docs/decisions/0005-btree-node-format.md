@@ -536,7 +536,7 @@ Since step 6:
 
 ## Amendment 6 (2026-12-01): destroying a tree
 
-- Status: proposed (Phase 6, step 0, 2026-12-01)
+- Status: accepted (Phase 6, step 11, 2026-12-01)
 
 ADR 0010 gives each model its own tree, so dropping a model must free every
 page of a tree. Phase 6, step 1 adds `BTree::destroy(self, &mut Pager)`. The

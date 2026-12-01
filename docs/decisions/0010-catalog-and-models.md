@@ -1,6 +1,6 @@
 # 0010. Catalog and models
 
-- Status: proposed (Phase 6, step 0, 2026-12-01)
+- Status: accepted (Phase 6, step 11, 2026-12-01)
 - Date: 2026-12-01
 
 ## Context
@@ -126,10 +126,14 @@ Phase 9 or 11. No owned-data ADR is needed.
 One `thiserror` enum `CatalogError` in `src/catalog/error.rs`: `Pager`
 (`#[from] PagerError`), `Engine` (`#[from] BTreeError`), `Document`
 (`#[from] DocumentError`), `InvalidName(&'static str)`, `ModelExists`,
-`NoSuchModel`, `InvalidSchema { path: String, reason: &'static str }`,
+`ModelNotFound`, `InvalidSchema { path: String, reason: &'static str }`,
 `Validation { path: String, rule: &'static str }`, `IdMismatch`,
 `DuplicateId`, `NotFound`, `CorruptCatalog(&'static str)`, `NoCatalog`.
-Errors never carry model names. Layout:
+`ModelNotFound` is the error for a missing model (the plan first called it
+`NoSuchModel`). `Database::delete` returns `Result<bool, CatalogError>`: `true`
+when a document was removed, `false` when no document has that `_id`. A
+missing document is not an error for delete, so there is no `NotFound` case
+there. Errors never carry model names. Layout:
 `src/catalog/{mod,error,name,schema,descriptor,database}.rs` and
 `pub mod catalog;` in `lib.rs`. The new layer sits above `storage` and
 `document`. The owned `String` paths are explained in ADR 0011.
@@ -142,12 +146,16 @@ added to the `StorageEngine` trait.
 ### 11. The REPL (Q12)
 
 - Commands: `create-model <name> [<schema json>]`, `drop-model <name>`,
-  `models` (prints `<name> root=<page> schema=<json|none>`),
+  `models` (prints `<name>`, followed by the schema JSON when there is one),
   `insert <model> <json>`, `replace <model> <id> <json>`,
   `find <model> <id>`, `delete <model> <id>`, `scan <model>`
   (`<uuid> : <json>`). `verify`, `checkpoint`, `stats` and `exit` stay.
 - The raw-JSON fast path becomes a helper: N words, then the rest of the line
   when it starts with `{`.
+- `replace` takes the `_id` as an argument (owner decision, step 10). JSON
+  input has no `$uuid` form (ADR 0009: extended forms are output only), so
+  the id cannot be read from the JSON text. The plan had `replace <model>
+  <json>`.
 - `set`, `get` and the key-value `delete` are removed (the owner confirmed).
   `REPL_ROOT` and the page-1 tree go away. `verify` checks the catalog tree
   plus every model tree.
