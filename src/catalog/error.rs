@@ -44,6 +44,9 @@ pub enum CatalogError {
     /// A model with this name already exists.
     #[error("Model already exists")]
     ModelExists,
+    /// No model has this name.
+    #[error("Model not found")]
+    ModelNotFound,
     /// The file has pages but no catalog (ADR 0010, option 8).
     #[error("File written before Phase 6: start a new file")]
     NoCatalog,

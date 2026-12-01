@@ -112,6 +112,34 @@ impl Database {
         })
     }
 
+    /// Drops a model: frees every page of its tree, overflow chains included
+    /// ([`BTree::destroy`]), and deletes its descriptor from the catalog, as
+    /// one pager operation. Any error aborts it, so the file is left as it
+    /// was. Does not sync.
+    ///
+    /// The whole drop is one WAL record with an image of every freed page
+    /// (ADR 0010, Consequences).
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
+    /// [`CatalogError::CorruptCatalog`] for a bad descriptor, or a pager or
+    /// tree error.
+    pub fn drop_model(&mut self, name: &str) -> Result<(), CatalogError> {
+        let name = ModelName::parse(name)?;
+        let catalog = self.catalog;
+        self.engine.pager_mut().atomic(|p| {
+            let mut buf = Vec::new();
+            if !catalog.get(p, name.as_bytes(), &mut buf)? {
+                return Err(CatalogError::ModelNotFound);
+            }
+            let root = Descriptor::parse(&buf)?.root;
+            BTree::open(p, root)?.destroy(p)?;
+            catalog.delete(p, name.as_bytes())?;
+            Ok(())
+        })
+    }
+
     /// Calls `f` with every model, in name order. The name and descriptor
     /// borrow from buffers that are reused for the next model.
     ///

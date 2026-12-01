@@ -1,4 +1,5 @@
-//! Tests for `Database` and model creation (Phase 6, step 6; ADR 0010).
+//! Tests for `Database`, model creation and drop (Phase 6, steps 6–7;
+//! ADR 0010).
 //! Page size is 512 bytes.
 
 #[path = "support/db.rs"]
@@ -158,6 +159,138 @@ fn verify_accounts_for_every_page_after_the_catalog_splits() -> anyhow::Result<(
         let value = vec![0u8; PAGE_SIZE / 8];
         tree.put(db.engine_mut().pager_mut(), &key, &value)?;
     }
+    db.verify()?;
+    Ok(())
+}
+
+/// Fills `root` with `count` entries; every 10th value spills into an
+/// overflow chain.
+fn fill(db: &mut Database, root: u32, count: usize) -> anyhow::Result<()> {
+    let tree = db.engine().open_tree(PageId::new(root))?;
+    for i in 0..count {
+        let key = format!("{i:05}").into_bytes();
+        let len = if i % 10 == 0 {
+            PAGE_SIZE * 3
+        } else {
+            PAGE_SIZE / 8
+        };
+        tree.put(db.engine_mut().pager_mut(), &key, &vec![7u8; len])?;
+    }
+    Ok(())
+}
+
+fn root_of(db: &Database, name: &str) -> anyhow::Result<u32> {
+    listing(db)?
+        .into_iter()
+        .find(|(n, _, _)| n == name)
+        .map(|(_, root, _)| root)
+        .context("model not listed")
+}
+
+#[test]
+fn drop_frees_every_page_of_the_model() -> anyhow::Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut db = new_db(&path)?;
+    db.create_model("keep", None)?;
+    db.create_model("gone", Some(r#"{"type":"object"}"#))?;
+    let keep = root_of(&db, "keep")?;
+    let gone = root_of(&db, "gone")?;
+    fill(&mut db, keep, 20)?;
+    fill(&mut db, gone, 200)?;
+    let free_before = db.engine().pager().free_page_count();
+    let gone_pages = {
+        let tree = db.engine().open_tree(PageId::new(gone))?;
+        let stats = storage_engine_rs::storage::btree::verify_tree(db.engine().pager(), tree)?;
+        ensure!(stats.height >= 2 && stats.overflow_pages > 0, "{stats:?}");
+        stats.node_pages + stats.overflow_pages
+    };
+
+    db.drop_model("gone")?;
+
+    let freed = db.engine().pager().free_page_count() - free_before;
+    ensure!(
+        usize::try_from(freed)? == gone_pages,
+        "{freed} != {gone_pages}"
+    );
+    ensure!(listing(&db)? == [("keep".to_string(), keep, false)]);
+    db.verify()?;
+    Ok(())
+}
+
+#[test]
+fn failed_drops_leave_no_trace() -> anyhow::Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut db = new_db(&path)?;
+    db.create_model("users", None)?;
+    let pages = db.engine().pager().page_count();
+    let wal = db.engine().pager().wal().end();
+
+    ensure!(matches!(
+        db.drop_model("missing"),
+        Err(CatalogError::ModelNotFound)
+    ));
+    ensure!(matches!(
+        db.drop_model("1bad"),
+        Err(CatalogError::InvalidName(_))
+    ));
+    ensure!(matches!(
+        db.drop_model("Users"),
+        Err(CatalogError::ModelNotFound)
+    ));
+    ensure!(db.engine().pager().page_count() == pages);
+    ensure!(db.engine().pager().wal().end() == wal);
+    ensure!(listing(&db)?.len() == 1);
+    db.verify()?;
+    Ok(())
+}
+
+#[test]
+fn a_dropped_name_can_be_created_again_and_reuses_pages() -> anyhow::Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut db = new_db(&path)?;
+    db.create_model("users", None)?;
+    let root = root_of(&db, "users")?;
+    fill(&mut db, root, 50)?;
+    let pages = db.engine().pager().page_count();
+
+    db.drop_model("users")?;
+    ensure!(matches!(
+        db.drop_model("users"),
+        Err(CatalogError::ModelNotFound)
+    ));
+    // Without a schema: at 512-byte pages a schema descriptor needs an
+    // overflow page in the catalog, which would grow the file by itself.
+    db.create_model("users", None)?;
+    let root = root_of(&db, "users")?;
+    fill(&mut db, root, 50)?;
+
+    let now = db.engine().pager().page_count();
+    ensure!(
+        now == pages,
+        "file grew: {pages} -> {now}, free {}",
+        db.engine().pager().free_page_count()
+    );
+    let tree = db.engine().open_tree(PageId::new(root))?;
+    let mut value = Vec::new();
+    ensure!(tree.get(db.engine().pager(), b"00049", &mut value)?);
+    db.verify()?;
+    Ok(())
+}
+
+#[test]
+fn a_drop_persists_across_reopen() -> anyhow::Result<()> {
+    let (_dir, path) = temp_db()?;
+    {
+        let mut db = new_db(&path)?;
+        db.create_model("a", None)?;
+        db.create_model("b", None)?;
+        let root = root_of(&db, "a")?;
+        fill(&mut db, root, 30)?;
+        db.drop_model("a")?;
+    }
+    let db = Database::open(&path)?;
+    let names: Vec<String> = listing(&db)?.into_iter().map(|(n, _, _)| n).collect();
+    ensure!(names == ["b"], "{names:?}");
     db.verify()?;
     Ok(())
 }
