@@ -91,3 +91,22 @@ fn clean_exit_prints_no_recovery() -> anyhow::Result<()> {
     anyhow::ensure!(!out.contains("recovered"), "unexpected output: {out:?}");
     Ok(())
 }
+
+#[test]
+fn inserted_document_survives_restart() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let out = run_repl(&db, "insert '{\"name\":\"ada\"}'\nexit\n")?;
+    // Output is "$ <uuid>\n"; the uuid is the 36-char token after the prompt.
+    let id = out
+        .lines()
+        .flat_map(str::split_whitespace)
+        .find(|t| t.len() == 36 && t.contains('-'))
+        .ok_or_else(|| anyhow::anyhow!("no uuid in {out:?}"))?;
+    let out = run_repl(&db, &format!("find {id}\n"))?;
+    anyhow::ensure!(
+        out.contains("\"name\":\"ada\""),
+        "unexpected output: {out:?}"
+    );
+    Ok(())
+}
