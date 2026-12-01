@@ -117,6 +117,10 @@ enum Op {
         key: usize,
     },
     Create,
+    /// Destroys a tree (never the last one, see `resolve_ops`).
+    Destroy {
+        tree: Index,
+    },
     Checkpoint,
 }
 
@@ -164,6 +168,10 @@ enum Act {
         key: usize,
     },
     Create,
+    /// Destroys the tree at this position; the later trees shift down.
+    Destroy {
+        tree: usize,
+    },
     Checkpoint,
 }
 
@@ -178,6 +186,7 @@ fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(tree, key, len, seed)| Op::Put { tree, key, len, seed }),
         30 => (any::<Index>(), 0..KEYS).prop_map(|(tree, key)| Op::Delete { tree, key }),
         2 => Just(Op::Create),
+        1 => any::<Index>().prop_map(|tree| Op::Destroy { tree }),
         3 => Just(Op::Checkpoint),
     ]
 }
@@ -219,7 +228,7 @@ fn pick(index: Index, len: usize) -> Option<usize> {
 }
 
 /// Resolves the tree choices against the number of trees at each step.
-/// `Create` at the limit is dropped.
+/// `Create` at the limit and `Destroy` of the last tree are dropped.
 fn resolve_ops(ops: &[Op]) -> Vec<Act> {
     let mut trees = 1usize;
     let mut acts = Vec::new();
@@ -249,6 +258,14 @@ fn resolve_ops(ops: &[Op]) -> Vec<Act> {
                 if trees < MAX_TREES {
                     trees = trees.saturating_add(1);
                     acts.push(Act::Create);
+                }
+            }
+            Op::Destroy { tree } => {
+                if trees > 1
+                    && let Some(tree) = pick(*tree, trees)
+                {
+                    trees = trees.saturating_sub(1);
+                    acts.push(Act::Destroy { tree });
                 }
             }
             Op::Checkpoint => acts.push(Act::Checkpoint),
@@ -297,6 +314,10 @@ fn model_at(acts: &[Act], acts_done: usize) -> Result<Vec<Model>> {
                     .remove(&model_key(*key));
             }
             Act::Create => models.push(Model::new()),
+            Act::Destroy { tree } => {
+                ensure!(*tree < models.len(), "no such model");
+                models.remove(*tree);
+            }
             Act::Checkpoint => {}
         }
     }
@@ -351,7 +372,7 @@ fn state(pager: &Pager, trees: &[BTree], acts_done: usize, path: &Path) -> Resul
     })
 }
 
-/// Runs one act. Returns the tree it changed, if any.
+/// Runs one act. Returns the tree it changed, if any (a destroyed tree is gone).
 fn apply(pager: &mut Pager, trees: &mut Vec<BTree>, act: &Act) -> Result<Option<BTree>> {
     match act {
         Act::Put {
@@ -373,6 +394,11 @@ fn apply(pager: &mut Pager, trees: &mut Vec<BTree>, act: &Act) -> Result<Option<
             let tree = BTree::create(pager)?;
             trees.push(tree);
             Ok(Some(tree))
+        }
+        Act::Destroy { tree } => {
+            ensure!(*tree < trees.len(), "no such tree");
+            trees.remove(*tree).destroy(pager)?;
+            Ok(None)
         }
         Act::Checkpoint => Ok(None),
     }
