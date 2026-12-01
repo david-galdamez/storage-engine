@@ -14,7 +14,9 @@ use std::path::Path;
 use crate::catalog::descriptor::{self, Descriptor};
 use crate::catalog::error::CatalogError;
 use crate::catalog::name::ModelName;
-use crate::storage::btree::{BTree, BTreeEngine, TreeStats, verify_file};
+use crate::catalog::schema::validate;
+use crate::document::{DocumentRef, Uuid};
+use crate::storage::btree::{BTree, BTreeEngine, BTreeScan, TreeStats, verify_file};
 use crate::storage::engine::{Direction, EngineCursor, StorageEngine};
 use crate::storage::pager::disk::{Pager, PagerOptions};
 
@@ -33,6 +35,20 @@ fn bootstrap(pager: &mut Pager) -> Result<BTree, CatalogError> {
         p.set_catalog_root(Some(tree.root()))?;
         Ok(tree)
     })
+}
+
+/// Reads the descriptor of `name` from the catalog into `buf` and parses it.
+fn lookup<'b>(
+    catalog: BTree,
+    pager: &Pager,
+    name: &ModelName<'_>,
+    buf: &'b mut Vec<u8>,
+) -> Result<Descriptor<'b>, CatalogError> {
+    buf.clear();
+    if !catalog.get(pager, name.as_bytes(), buf)? {
+        return Err(CatalogError::ModelNotFound);
+    }
+    Descriptor::parse(buf)
 }
 
 impl Database {
@@ -138,6 +154,117 @@ impl Database {
             catalog.delete(p, name.as_bytes())?;
             Ok(())
         })
+    }
+
+    /// Inserts the document `doc` under `id` in `model`, as one pager
+    /// operation. Does not sync.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::DuplicateId`] if `id` exists (the operation aborts, so
+    /// the old value is kept), plus the errors of [`Database::replace`] other
+    /// than `NotFound`.
+    pub fn insert(&mut self, model: &str, id: Uuid, doc: &[u8]) -> Result<(), CatalogError> {
+        self.put_document(model, id, doc, false)
+    }
+
+    /// Replaces the document stored under `id` in `model` with `doc`, as one
+    /// pager operation. `doc` must carry the same `_id`. Does not sync.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
+    /// [`CatalogError::Document`] if `doc` is not a valid document,
+    /// [`CatalogError::IdMismatch`] if its `_id` is not `id`,
+    /// [`CatalogError::Validation`] against the model schema,
+    /// [`CatalogError::NotFound`] if `id` does not exist, or a pager or tree
+    /// error. Any error aborts the operation.
+    pub fn replace(&mut self, model: &str, id: Uuid, doc: &[u8]) -> Result<(), CatalogError> {
+        self.put_document(model, id, doc, true)
+    }
+
+    /// Shared by insert and replace: parse, check `_id`, validate, then `put`.
+    /// The `put` tells whether the key existed. If that disagrees with
+    /// `replace`, the error aborts the operation and undoes the write.
+    fn put_document(
+        &mut self,
+        model: &str,
+        id: Uuid,
+        doc: &[u8],
+        replace: bool,
+    ) -> Result<(), CatalogError> {
+        let name = ModelName::parse(model)?;
+        let parsed = DocumentRef::parse(doc)?;
+        if parsed.id() != Some(id) {
+            return Err(CatalogError::IdMismatch);
+        }
+        let catalog = self.catalog;
+        self.engine.pager_mut().atomic(|p| {
+            let mut buf = Vec::new();
+            let descriptor = lookup(catalog, p, &name, &mut buf)?;
+            if let Some(schema) = descriptor.schema {
+                validate(schema, parsed.root())?;
+            }
+            let existed = BTree::open(p, descriptor.root)?.put(p, id.as_bytes(), doc)?;
+            match (existed, replace) {
+                (true, false) => Err(CatalogError::DuplicateId),
+                (false, true) => Err(CatalogError::NotFound),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    /// Copies the document stored under `id` in `model` into `out` (cleared
+    /// first) and returns whether it exists.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
+    /// [`CatalogError::CorruptCatalog`], or a tree error.
+    pub fn find(&self, model: &str, id: Uuid, out: &mut Vec<u8>) -> Result<bool, CatalogError> {
+        let name = ModelName::parse(model)?;
+        let pager = self.engine.pager();
+        let root = lookup(self.catalog, pager, &name, out)?.root;
+        out.clear();
+        Ok(BTree::open(pager, root)?.get(pager, id.as_bytes(), out)?)
+    }
+
+    /// Deletes the document stored under `id` in `model`. Returns whether it
+    /// existed. Does not sync.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
+    /// [`CatalogError::CorruptCatalog`], or a pager or tree error.
+    pub fn delete(&mut self, model: &str, id: Uuid) -> Result<bool, CatalogError> {
+        let name = ModelName::parse(model)?;
+        let catalog = self.catalog;
+        let pager = self.engine.pager_mut();
+        let mut buf = Vec::new();
+        let root = lookup(catalog, pager, &name, &mut buf)?.root;
+        Ok(BTree::open(pager, root)?.delete(pager, id.as_bytes())?)
+    }
+
+    /// Opens a cursor over the documents of `model` between `lower` and
+    /// `upper` (keys are the 16 bytes of the `_id`), in `dir` order. Values
+    /// are the document bytes ([`EngineCursor::next_entry`]).
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
+    /// [`CatalogError::CorruptCatalog`], or a tree error.
+    pub fn scan<'a>(
+        &'a self,
+        model: &str,
+        lower: Bound<&'a [u8]>,
+        upper: Bound<&'a [u8]>,
+        dir: Direction,
+    ) -> Result<BTreeScan<'a>, CatalogError> {
+        let name = ModelName::parse(model)?;
+        let mut buf = Vec::new();
+        let root = lookup(self.catalog, self.engine.pager(), &name, &mut buf)?.root;
+        let tree = self.engine.open_tree(root)?;
+        Ok(self.engine.scan(tree, lower, upper, dir)?)
     }
 
     /// Calls `f` with every model, in name order. The name and descriptor

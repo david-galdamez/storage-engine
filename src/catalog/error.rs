@@ -47,6 +47,16 @@ pub enum CatalogError {
     /// No model has this name.
     #[error("Model not found")]
     ModelNotFound,
+    /// The `_id` inside a document is missing, is not a uuid, or differs from
+    /// the key it is stored under.
+    #[error("Document _id does not match the key")]
+    IdMismatch,
+    /// An insert found a document with this `_id` in the model.
+    #[error("A document with this _id already exists")]
+    DuplicateId,
+    /// A replace found no document with this `_id` in the model.
+    #[error("Document not found")]
+    NotFound,
     /// The file has pages but no catalog (ADR 0010, option 8).
     #[error("File written before Phase 6: start a new file")]
     NoCatalog,
