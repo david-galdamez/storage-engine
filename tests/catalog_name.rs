@@ -7,7 +7,7 @@ use storage_engine_rs::catalog::{CatalogError, MAX_NAME_LEN, ModelName};
 fn reason(name: &str) -> Option<&'static str> {
     match ModelName::parse(name) {
         Err(CatalogError::InvalidName(reason)) => Some(reason),
-        Ok(_) => None,
+        _ => None,
     }
 }
 

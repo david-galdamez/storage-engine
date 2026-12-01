@@ -6,6 +6,7 @@
 
 pub mod error;
 pub mod name;
+pub mod schema;
 
 pub use error::CatalogError;
 pub use name::{MAX_NAME_LEN, ModelName};

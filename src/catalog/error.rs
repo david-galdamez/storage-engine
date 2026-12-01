@@ -7,4 +7,25 @@ pub enum CatalogError {
     /// A model name breaks the naming rules. The text says which rule.
     #[error("Invalid model name: {0}")]
     InvalidName(&'static str),
+    /// A validation schema breaks the rules of ADR 0011. `path` is the
+    /// location in the schema (`properties.a.items.type`, empty for the root
+    /// object itself). The path is an owned `String` built only on failure
+    /// (ADR 0011, option 3).
+    #[error("Invalid schema at '{path}': {reason}")]
+    InvalidSchema {
+        /// Where in the schema, as dotted keywords and property names.
+        path: String,
+        /// Which rule was broken.
+        reason: &'static str,
+    },
+    /// A document does not match the model's schema. `path` is the field
+    /// (`a.b.2`, array indexes as numbers, empty for the root). The path is
+    /// an owned `String` built only on failure (ADR 0011, option 3).
+    #[error("Document does not match the schema at '{path}': {rule}")]
+    Validation {
+        /// Where in the document.
+        path: String,
+        /// Which rule was broken.
+        rule: &'static str,
+    },
 }
