@@ -21,9 +21,11 @@
 //! non-root node is left empty (ADR 0005, invariant 8). The descent is shared: `descend` finds the leaf for a key or the
 //! first or last leaf of the tree, and the range cursor reuses it to seek.
 //!
-//! `create`, `put` and `delete` each run as one pager operation
-//! ([`Pager::atomic`]): one WAL record, applied whole or not at all (ADR 0006,
-//! ADR 0005 amendment 5).
+//! `create`, `put`, `delete` and [`BTree::destroy`] each run as one pager
+//! operation ([`Pager::atomic`]): one WAL record, applied whole or not at all
+//! (ADR 0006, ADR 0005 amendments 5 and 6). `destroy` frees every page of a
+//! tree (nodes and overflow chains) with a post-order walk driven by the same
+//! breadcrumbs, and consumes the handle.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -536,6 +538,102 @@ impl BTree {
         free_old_chain(pager, old_chain)?;
 
         Ok(true)
+    }
+
+    /// Frees every page of the tree: all its nodes, the root included, and
+    /// every overflow chain. Takes the handle by value, so it cannot be used
+    /// afterwards. Runs as one pager operation (ADR 0005, amendment 6): all
+    /// the pages are freed or none are. Does not sync.
+    ///
+    /// # Errors
+    ///
+    /// - [`BTreeError::Pager`] if a page cannot be read or freed, if the
+    ///   commit fails (for example `WalError::RecordTooLarge` for a huge tree),
+    ///   or if the pager is poisoned (see [`Pager::atomic`]).
+    /// - [`BTreeError::Node`], [`BTreeError::CorruptTree`] or the errors of an
+    ///   overflow chain walk if a page is corrupt. Nothing is freed.
+    pub fn destroy(self, pager: &mut Pager) -> Result<(), BTreeError> {
+        pager.atomic(|p| self.destroy_inner(p))
+    }
+
+    /// Body of [`BTree::destroy`], run inside one pager operation.
+    ///
+    /// Post-order walk. `path` holds the internal nodes from the root to the
+    /// parent of `current`, each with the child position being visited. A leaf
+    /// frees its chains and then itself; then the walk goes up: the parent is
+    /// re-read (it is still allocated), the next child is visited, and after
+    /// its last child the parent is freed too. A page is read only before it
+    /// is freed, because it is freed only after everything below it.
+    fn destroy_inner(self, pager: &mut Pager) -> Result<(), BTreeError> {
+        let mut buffer = page_buffer(pager);
+        let mut path = Path::new(self.root);
+        let mut current = self.root;
+
+        loop {
+            pager.read_page(current, &mut buffer)?;
+            let node_error = |source| BTreeError::Node {
+                page: current,
+                source,
+            };
+
+            match page_type(&buffer) {
+                Ok(PageType::BTreeInternal) => {
+                    let node = InternalNode::new(&buffer).map_err(node_error)?;
+                    let first = node.child_at(0).map_err(node_error)?;
+                    path.push(Crumb {
+                        page: current,
+                        pos: 0,
+                        last: node.cell_count() == 0,
+                    })?;
+                    current = first;
+                    continue;
+                }
+                Ok(PageType::BTreeLeaf) => {
+                    let leaf = LeafNode::new(&buffer).map_err(node_error)?;
+                    for index in 0..leaf.cell_count() {
+                        let cell = leaf.cell(index).map_err(node_error)?;
+                        free_old_chain(pager, overflow_chain(cell.value))?;
+                    }
+                    pager.free_page(current)?;
+                }
+                _ => {
+                    return Err(BTreeError::CorruptTree {
+                        page: current,
+                        reason: if path.as_slice().is_empty() {
+                            "root is not a B+Tree node"
+                        } else {
+                            "child is not a B+Tree node"
+                        },
+                    });
+                }
+            }
+
+            // Go up until a parent has a next child; free the parents that
+            // are done. An empty path means the root was just freed.
+            current = loop {
+                let Some(crumb) = path.pop() else {
+                    return Ok(());
+                };
+                pager.read_page(crumb.page, &mut buffer)?;
+                let parent_error = |source| BTreeError::Node {
+                    page: crumb.page,
+                    source,
+                };
+                let parent = InternalNode::new(&buffer).map_err(parent_error)?;
+                if crumb.last {
+                    pager.free_page(crumb.page)?;
+                    continue;
+                }
+                let pos = crumb.pos.saturating_add(1);
+                let next = parent.child_at(pos).map_err(parent_error)?;
+                path.push(Crumb {
+                    page: crumb.page,
+                    pos,
+                    last: pos == parent.cell_count(),
+                })?;
+                break next;
+            };
+        }
     }
 
     /// Descends from the root to the leaf chosen by `target`: the leaf whose
