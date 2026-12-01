@@ -28,4 +28,11 @@ pub enum CatalogError {
         /// Which rule was broken.
         rule: &'static str,
     },
+    /// The catalog holds bytes that break the rules of ADR 0010 (a descriptor
+    /// that is not a valid document, or has the wrong keys or values).
+    #[error("Corrupt catalog: {0}")]
+    CorruptCatalog(&'static str),
+    /// A document error, for example malformed schema JSON given to a model.
+    #[error(transparent)]
+    Document(#[from] crate::document::DocumentError),
 }

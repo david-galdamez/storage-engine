@@ -18,7 +18,8 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
 use super::{DocumentBuilder, DocumentError, DocumentRef, ObjectRef, Value};
 
-/// Streams the members of one top-level JSON object into `b`'s open root.
+/// Streams the members of one top-level JSON object into `b`'s open object:
+/// the root, or a nested object opened with `begin_object`.
 ///
 /// `_id` is neither generated nor checked here: the caller writes `_id` first
 /// when it wants one, and a JSON `_id` member then fails with `DuplicateKey`
