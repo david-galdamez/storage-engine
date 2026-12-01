@@ -9,6 +9,8 @@ Related decisions: [ADR 0008](../decisions/0008-document-format.md) (document
 format). It adds a note to [ADR 0005](../decisions/0005-btree-node-format.md)
 (section 5: the entry table at the front of the document keeps the inline
 prefix option open, without implementing it).
+[ADR 0009](../decisions/0009-json-serde.md) (JSON input through serde_json)
+amends ADR 0008 section 10.
 
 Out of scope: catalog and collections (Phase 6; the REPL keeps one tree at
 page 1), validation and schemas (Phase 6), filters and projections (Phase 7;
@@ -49,11 +51,12 @@ Pages; Ch. 2 B-Tree Basics (sequential keys); Ch. 4 Overflow Pages.
 - `_id`: UUID v7, 16 raw bytes as the B+Tree key, also stored inside the
   document. Randomness from `/dev/urandom` through `std::fs` (temporary, unix only,
   marked `// shortcut:`).
-- JSON is hand written. Output uses `{"$uuid"}`, `{"$binary"}`, `{"$date"}`
-  and `{"$float"}` for the types JSON lacks.
+- JSON input uses `serde_json` through a streaming visitor (ADR 0009). Output
+  is hand written and uses `{"$uuid"}`, `{"$binary"}`, `{"$date"}` and
+  `{"$float"}` for the types JSON lacks.
 - One `thiserror` enum `DocumentError`.
-- No new dependency, no `unsafe`, no panics. No owned-data ADR: readers borrow,
-  `Uuid` is `Copy`.
+- No new dependency except `serde` and `serde_json` (ADR 0009). No `unsafe`,
+  no panics. No owned-data ADR: readers borrow, `Uuid` is `Copy`.
 
 ## How each step works
 
@@ -68,10 +71,10 @@ See [AGENTS.md](../../AGENTS.md) sections 3 and 4.
 | 0  | ADR and roadmap      | ADR 0008 (proposed), note in ADR 0005 and in the phase 2 roadmap, this file, README row                      | Ch. 3 intro; Binary Encoding; Versioning       | Done |
 | 1  | `Uuid` and skeleton  | `document/{mod,error,uuid}.rs`, `lib.rs`; `tests/document_uuid.rs` (version and variant bits, big-endian ms prefix, memcmp order, Display/FromStr round trip with proptest, FromStr never panics, `now_v7` distinct) | Ch. 3 Primitive Types; Ch. 2 B-Tree Basics | Done |
 | 2  | Reader               | `document/reader.rs`: `DocumentRef::parse`, `ObjectRef`/`ArrayRef` (`get`, `len`, `iter`), `Value<'a>`, `get_path`, `id`; `tests/document_reader.rs` (hand-written byte fixtures, every rejection rule, proptest on random bytes and byte-flip mutations) | Ch. 3 Strings and Variable-size Data; Slotted Pages | Done |
-| 3  | Builder              | `document/builder.rs`; `tests/document_builder.rs` (model to builder to parse to read round trip, golden bytes against the step 2 fixture, misuse errors, duplicate key, size and depth limits) | Ch. 3 Bit-Packed Data | In review |
-| 4  | JSON in and out      | `document/json.rs`, `Display` for `DocumentRef`; unit tests (escapes, surrogates, int vs float, depth, trailing garbage), proptest model to JSON to document, parser never panics | —                                              | Todo      |
+| 3  | Builder              | `document/builder.rs`; `tests/document_builder.rs` (model to builder to parse to read round trip, golden bytes against the step 2 fixture, misuse errors, duplicate key, size and depth limits) | Ch. 3 Bit-Packed Data | Done |
+| 4  | JSON in and out      | `document/json.rs` (input through `serde_json`, ADR 0009; `serde` and `serde_json` added to `Cargo.toml`), `Display` for `DocumentRef`; unit tests (escapes, surrogates, int vs float, depth, trailing garbage), proptest model to JSON to document, parser never panics | —                                              | In review |
 | 5  | REPL                 | `Insert { json }` and `Find { id }` in `src/cmd/commands.rs` and `repl.rs`; `scan` prints `<uuid> : <json>` for 16-byte keys with a valid document; tests including a large document in overflow and `tests/repl.rs` restart | Ch. 4 Overflow Pages | Todo |
-| 6  | Docs                 | ADR 0008 accepted, roadmap statuses and known limits, README (status, REPL commands, types table), AGENTS.md section 9 row | —                                              | Todo      |
+| 6  | Docs                 | ADR 0008 and ADR 0009 accepted, roadmap statuses and known limits, README (status, REPL commands, types table), AGENTS.md section 9 rows (document format; JSON input: serde_json visitor, ADR 0009) | —                                              | Todo      |
 
 One commit per step on `feat/documents`.
 
@@ -93,5 +96,7 @@ One commit per step on `feat/documents`.
   equal.
 - JSON integers beyond `i64` become a lossy `f64`; extended JSON is output
   only; quoting JSON for `shlex` in the REPL is awkward.
+- `-0` parses as the float `-0.0`, not as the integer `0`.
+- JSON syntax errors report line and column from `serde_json` (ADR 0009).
 - The table-first layout only keeps the ADR 0005 inline prefix option open.
 - One REPL tree holds `set`/`get` keys and documents until the Phase 6 catalog.

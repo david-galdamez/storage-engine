@@ -36,8 +36,9 @@ REPL `insert` / `find`.
 
 Constraints:
 
-- New layer `src/document/` above `storage`. No new dependency, no `unsafe`,
-  no panics (AGENTS.md 5.2, 5.3).
+- New layer `src/document/` above `storage`. No new dependency except `serde`
+  and `serde_json` for JSON input (ADR 0009). No `unsafe`, no panics
+  (AGENTS.md 5.2, 5.3).
 - No change to the pager file format, the WAL or the `StorageEngine` trait.
 - Reading never allocates per field: `DocumentRef<'a>` borrows the buffer
   (AGENTS.md 5.1).
@@ -182,6 +183,11 @@ ADR) or a `cfg(windows)` path.
 
 **Chosen:** hand-written.
 
+Amendment (2026-11-30, ADR 0009): the JSON input path is no longer
+hand-written. `serde_json` lexes the text and a serde visitor streams each
+token into `DocumentBuilder`. The writer stays hand-written. The hand-written
+parser that this section chose was removed.
+
 ## Decision
 
 ### Types
@@ -300,7 +306,8 @@ and `FromStr` use the 8-4-4-4-12 hex form.
 
 `json::parse_into(input: &str, b: &mut DocumentBuilder)` streams the members
 of a top-level object into the builder's open top object (the REPL writes `_id`
-first). Numbers: `i64` first, else `f64`; non-finite values are rejected.
+first). Numbers: `i64` first, else `f64`; `-0` parses as the float `-0.0`;
+non-finite values are rejected.
 Strings support every escape, including `\u` surrogate pairs, and are
 borrowed when there is no escape. Depth is limited. Output (`Display` for
 `DocumentRef`): uuid, binary and datetime print as `{"$uuid":"..."}`,
@@ -314,7 +321,7 @@ user-given `_id` is a duplicate-key error.
 `builder.rs`, `json.rs`, and `pub mod document;` in `lib.rs`. One `thiserror`
 enum `DocumentError`: `Truncated`, `BadVersion`, `BadTag`, `Malformed(&'static
 str)`, `InvalidUtf8`, `DuplicateKey`, `TooLarge`, `TooDeep`,
-`Builder(&'static str)`, `Json { pos, reason }`, `BadUuid`, `Io`.
+`Builder(&'static str)`, `Json(serde_json::Error)`, `BadUuid`, `Io`.
 
 Storage: B+Tree key = the 16 raw UUID bytes, value = the document bytes. Until
 the catalog (Phase 6) the REPL calls `engine.put` directly. Phase 5 defines
@@ -350,5 +357,5 @@ is Phase 8.
   extended JSON as input; REPL delete or update of documents; zero-copy reads
   from page guards (Phase 9); a monotonic counter within one millisecond for
   v7; any change to the file header, the WAL or the engine trait.
-- No new dependency, no `unsafe`, no format change of the pager file or the
-  WAL. No owned-data ADR: `DocumentRef` and `Value<'a>` borrow everything.
+- No new dependency except serde and serde_json for JSON input (ADR 0009),
+  no `unsafe`, no format change of the pager file or the WAL. No owned-data ADR: `DocumentRef` and `Value<'a>` borrow everything.
