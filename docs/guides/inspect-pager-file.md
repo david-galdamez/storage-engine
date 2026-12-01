@@ -89,7 +89,7 @@ version 2").
 | `05 00 00 00`             | 32     | page count = 5 (including page 0) |
 | `04 00 00 00`             | 36     | free list head = page 4 |
 | `02 00 00 00`             | 40     | free list count = 2 |
-| `00 00 00 00`             | 44     | catalog root = 0 (none yet) |
+| `00 00 00 00`             | 44     | catalog root = 0 (none: this demo has no catalog; a REPL file has `01 00 00 00`, see the WAL section) |
 | zeros                     | 48-511 | reserved |
 
 ## Page 1: slotted page with a hole (offset `0x200`)
@@ -271,7 +271,10 @@ atomic: a record is either whole and valid, or the operation never happened.
 
 ### Watching records with the REPL
 
-The demo has no records left, so use the REPL (4096-byte pages). Terminal 1:
+The demo has no records left, so use the REPL (4096-byte pages). In a REPL
+file the catalog is at page 1: `catalog_root` (offset 44 of the file header)
+is `01 00 00 00`. The catalog maps each model name to the root page of the
+model's own tree. Terminal 1:
 
 ```bash
 cargo build
@@ -280,77 +283,61 @@ rm -f target/wal-demo.db target/wal-demo.db-wal
 ```
 
 ```
-$ set a 1
+$ create-model users
 OK
-$ set b 2
-OK
+$ insert users {"a": 1}
+01a23350-cc33-7acb-b9d0-e512fcdc9e2e
 ```
 
-Terminal 2, while the REPL is still running:
+The UUID you see will differ. Terminal 2, while the REPL is still running:
 
 ```bash
 ls -l target/wal-demo.db-wal
 xxd -l 32 target/wal-demo.db-wal
+xxd -s 32 -l 32 target/wal-demo.db-wal
+xxd -s 12356 -l 32 target/wal-demo.db-wal
 ```
 
 ```
--rw-r--r-- 1 ... 8280 ... target/wal-demo.db-wal
+-rw-r--r-- 1 ... 16480 ... target/wal-demo.db-wal
 00000000: 5354 454e 4757 414c 0100 0000 0010 0000  STENGWAL........
 00000010: 4020 0000 0000 0000 0000 0000 dcef 0570  @ .............p
+00000020: 2dc7 3654 2430 0000 6020 0000 0000 0000  -.6T$0..` ......
+00000030: 0100 0000 0300 0000 0000 0000 da27 fdfb  .............'..
+00003044: b2a9 70b5 1c10 0000 8450 0000 0000 0000  ..p......P......
+00003054: 0100 0000 0100 0000 0200 0000 e8ee c54b  ...............K
 ```
 
 The page size at offset 12 is `00 10 00 00` = 4096. `base_lsn` is
-`40 20 00 00 ...` = `0x2040` = 8256, not 0: when the REPL created the database,
-`BTree::create` wrote a record, and the REPL then checkpointed it (it calls
-`sync()` once after creating the tree). The WAL is 8280 bytes: 32 + two records
-of 4124.
+`40 20 00 00 ...` = `0x2040` = 8256, not 0: when the REPL created the file,
+the bootstrap record (pages 0 and 1, 8224 bytes) was checkpointed, so the WAL
+starts after it (32 + 8224).
+
+The first record is at WAL offset 32. Its fields are the same as in the table
+above (CRC, `total_len`, `lsn`, `kind`, `n`), with these values:
+
+| Record offset | Value | Meaning |
+|---------------|-------|---------|
+| 4             | `24 30 00 00` = 12324 | `total_len` = 24 + 3 * (4 + 4096) |
+| 8             | `60 20 ...` = 8288    | `lsn` = 8256 + 32 |
+| 20            | 3                     | `n`, three page images |
+| 24, 4124, 8224 | page ids 0, 1, 2 | `create-model users`: the file header (page count), the catalog page (the new descriptor of `users`) and the new, empty model tree at page 2 |
+
+The second record starts at WAL offset 12356 (`0x3044`). It has one image,
+page 2, the leaf of the `users` tree. Its `lsn` is `0x5084` = 20612 = 8256 +
+12356. That is the `insert`: one page changed, and it is the model's page, not
+page 1.
+
+The database file is not forced to follow (no-force). While the REPL runs,
+page 2 of `target/wal-demo.db` is still all zeros, and the catalog page still
+has the LSN of the bootstrap record:
 
 ```bash
-xxd -s 32 -l 32 target/wal-demo.db-wal      # record 1 (set a 1)
-xxd -s 4156 -l 32 target/wal-demo.db-wal    # record 2 (set b 2)
+xxd -s 0x2000 -l 16 target/wal-demo.db      # page 2: still zeros
 ```
 
-```
-00000020: 2603 a375 1c10 0000 6020 0000 0000 0000  &..u....` ......
-00000030: 0100 0000 0100 0000 0100 0000 d501 d6d9  ................
-0000103c: 4d9a f533 1c10 0000 7c30 0000 0000 0000  M..3....|0......
-0000104c: 0100 0000 0100 0000 0100 0000 388b 8499  ............8...
-```
-
-Record 1, at WAL offset 32 (the offsets in the first column are file offsets of
-the dump, so the record fields are relative to `0x20`):
-
-| Bytes (hex)     | Record offset | Field |
-|-----------------|---------------|-------|
-| `26 03 a3 75`   | 0             | CRC32 of the rest of the record = `0x75a30326` |
-| `1c 10 00 00`   | 4             | `total_len` = `0x101c` = 4124 = 24 + 1 * (4 + 4096) |
-| `60 20 00 00 00 00 00 00` | 8   | `lsn` = `0x2060` = 8288 = `base_lsn` 8256 + 32 |
-| `01`            | 16            | kind = page images |
-| `00 00 00`      | 17            | reserved |
-| `01 00 00 00`   | 20            | n = 1 image |
-| `01 00 00 00`   | 24            | page id = 1: the B+Tree root, the only page `set a 1` changed |
-| `d5 01 d6 d9 ...` | 28          | the image: the first 4 bytes are page 1's checksum |
-
-Record 2 starts at 32 + 4124 = 4156 (`0x103c`) and its LSN is `0x307c` =
-12412 = 8256 + 4156. It holds a new image of page 1 again (the leaf now has two
-entries).
-
-The database file is **not** forced to follow (no-force). Page 1 of
-`target/wal-demo.db` already has record 2's LSN in its page header:
-
-```bash
-xxd -s 0x1000 -l 16 target/wal-demo.db
-```
-
-```
-00001000: cde9 c9a1 0400 0000 2000 0000 0000 0000  ........ .......
-```
-
-Page 1 still holds the image that the last checkpoint wrote. Its page LSN is
-`20 00 ...` = `0x20` = 32, the record of `BTree::create`, not `0x307c`, the LSN
-of record 2. The two `set` commits put the new image of page 1 in the WAL and in
-the buffer pool as a dirty frame, not in the file. If the machine lost power
-now, recovery would replay the two records from the WAL.
+Both operations are only in the WAL and in the buffer pool as dirty frames. If
+the machine lost power now, recovery would replay the two records from the WAL.
 
 To capture this yourself, the REPL must stay alive while you run `xxd` in the
 second terminal, as above; `exit` checkpoints and empties the WAL.
@@ -359,7 +346,7 @@ second terminal, as above; `exit` checkpoints and empties the WAL.
 
 ```
 $ checkpoint
-OK wal_bytes=8280->32
+OK wal_bytes=16480->32
 ```
 
 `checkpoint` writes the dirty pages of the buffer pool to the database file,
@@ -372,28 +359,28 @@ xxd target/wal-demo.db-wal
 
 ```
 00000000: 5354 454e 4757 414c 0100 0000 0010 0000  STENGWAL........
-00000010: 9840 0000 0000 0000 0000 0000 f63a 617a  .@...........:az
+00000010: a060 0000 0000 0000 0000 0000 dbf5 d8ee  .`..............
 ```
 
-`base_lsn` is now `98 40 ...` = `0x4098` = 16536 = 8256 + 8280 (the old base plus
-the old length). If a crash happens after the new header is written but before
-the file is truncated, the old records are still there. They do not replay:
-their LSNs are `old_base + offset`, but recovery expects `new_base + offset`, and
-`old_base + offset < new_base + offset`, so the first record fails the LSN check
-and ends the log.
+`base_lsn` is now `a0 60 ...` = `0x60a0` = 24736 = 8256 + 16480 (the old base
+plus the old length). If a crash happens after the new header is written but
+before the file is truncated, the old records are still there. They do not
+replay: their LSNs are `old_base + offset`, but recovery expects
+`new_base + offset`, and `old_base + offset < new_base + offset`, so the first
+record fails the LSN check and ends the log.
 
 ### Crash and recovery with `kill -9`
 
 With the REPL running on a database that has just been checkpointed (WAL of 32
-bytes), write one more key:
+bytes), insert one more document:
 
 ```
-$ set c 3
-OK
+$ insert users {"b": 2}
+01a23350-d3fc-78ce-88e4-a1922bb1af19
 ```
 
-The WAL is now 4156 bytes: 32 + one record of 4124. From another terminal,
-kill the REPL without letting it exit:
+The WAL is now 4156 bytes: 32 + one record of 4124 (one page image, page 2).
+From another terminal, kill the REPL without letting it exit:
 
 ```bash
 pgrep -af '^./target/debug/storage-engine-rs'    # find the process id
@@ -406,21 +393,20 @@ and `storage-engine-rs` has 17. Do not use `pkill -f` with a pattern that also
 appears in your own command line. If you started the REPL with `cargo run`,
 killing `cargo` may not kill the child process.)
 
-Start the REPL again:
+Start the REPL again and list the model:
 
 ```
 $ ./target/debug/storage-engine-rs target/wal-demo.db
 recovered 1 operation (1 page) from target/wal-demo.db-wal
-$ get c
-3
+$ scan users
+01a23350-cc33-7acb-b9d0-e512fcdc9e2e : {"_id":{"$uuid":"01a23350-cc33-7acb-b9d0-e512fcdc9e2e"},"a":1}
+01a23350-d3fc-78ce-88e4-a1922bb1af19 : {"_id":{"$uuid":"01a23350-d3fc-78ce-88e4-a1922bb1af19"},"b":2}
 ```
 
 Recovery found one valid record, wrote its page into the database file, and
-reset the WAL. The page of `set c 3` existed only in the WAL and in the killed
-process's buffer pool, so recovery is what brought it back.
-`xxd -l 32 target/wal-demo.db-wal` now shows
-`base_lsn` = `d4 50 ...` = `0x50d4` = 20692 = 16536 + 4156. A clean `exit`
-checkpoints too, so the next start prints no message.
+reset the WAL. The page of the second document existed only in the WAL and in
+the killed process's buffer pool, so recovery is what brought it back. The
+first document was already in the file, from the checkpoint.
 
 `kill -9` only tests a **process** crash: the operating system still holds the
 pages the process wrote and flushes them to disk afterwards. Real power-loss

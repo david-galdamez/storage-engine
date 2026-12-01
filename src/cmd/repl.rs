@@ -4,21 +4,18 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-use storage_engine_rs::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, json};
+use storage_engine_rs::catalog::{CatalogError, Database};
+use storage_engine_rs::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, Value, json};
 use storage_engine_rs::storage::{
-    btree::{BTree, BTreeEngine, error::BTreeError, verify_file},
-    engine::{Direction, EngineCursor, StorageEngine},
-    pager::{
-        disk::{Pager, PagerOptions},
-        error::PagerError,
-        types::PageId,
-    },
+    btree::error::BTreeError,
+    engine::{Direction, EngineCursor},
+    pager::{disk::PagerOptions, error::PagerError},
     wal::{log::wal_path, recovery::RecoveryReport},
 };
 
 use crate::cmd::commands;
 
-/// Errors of the test REPL: bad input, I/O, and pager or engine failures.
+/// Errors of the test REPL: bad input, I/O, and catalog or document failures.
 #[derive(thiserror::Error, Debug)]
 pub enum ReplError {
     #[error("InputError: {0}")]
@@ -29,32 +26,23 @@ pub enum ReplError {
     Io(#[from] std::io::Error),
     #[error("Pager error: {0}")]
     Pager(#[from] PagerError),
+    #[error("Catalog error: {0}")]
+    Catalog(#[from] CatalogError),
     #[error("Engine error: {0}")]
     Engine(#[from] BTreeError),
     #[error("Document error: {0}")]
     Document(#[from] DocumentError),
-    #[error("Not a REPL database: the tree root is not page 1")]
-    NotAReplDatabase,
     #[error("found {wal} without {db}: remove it to start a new database", wal = .wal.display(), db = .db.display())]
     StaleWal { db: PathBuf, wal: PathBuf },
 }
 
 type ReplResult<T> = Result<T, ReplError>;
 
-/// The REPL tree always lives at page 1: the first page allocated after the
-/// file header.
-const REPL_ROOT: PageId = PageId::new(1);
-
 /// Opens the database at `path`, creating it if it does not exist.
-fn open_or_create(path: &Path) -> ReplResult<(BTreeEngine, BTree)> {
-    match Pager::open(path) {
-        Ok(pager) => {
-            let engine = BTreeEngine::new(pager);
-            // shortcut: REPL tree is fixed at page 1, replace with a catalog lookup in Phase 6
-            let tree = engine.open_tree(REPL_ROOT)?;
-            Ok((engine, tree))
-        }
-        Err(PagerError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+fn open_or_create(path: &Path) -> ReplResult<Database> {
+    match Database::open(path) {
+        Ok(db) => Ok(db),
+        Err(CatalogError::Pager(PagerError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
             let wal = wal_path(path);
             if wal.exists() {
                 return Err(ReplError::StaleWal {
@@ -62,13 +50,7 @@ fn open_or_create(path: &Path) -> ReplResult<(BTreeEngine, BTree)> {
                     wal,
                 });
             }
-            let mut pager = Pager::create(path, PagerOptions::default())?;
-            let tree = BTree::create(&mut pager)?;
-            if tree.root() != REPL_ROOT {
-                return Err(ReplError::NotAReplDatabase);
-            }
-            pager.sync()?;
-            Ok((BTreeEngine::new(pager), tree))
+            Ok(Database::create(path, PagerOptions::default())?)
         }
         Err(e) => Err(e.into()),
     }
@@ -95,11 +77,13 @@ fn recovery_message(report: RecoveryReport, wal: &Path) -> Option<String> {
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be opened or created, or if stdin or
+/// Returns an error if the file cannot be opened or created (a file written
+/// before Phase 6 is refused with [`CatalogError::NoCatalog`]), or if stdin or
 /// stdout fails. Errors of a single command are printed and the REPL goes on.
 pub fn run(path: &Path) -> ReplResult<()> {
-    let (mut engine, tree) = open_or_create(path)?;
-    if let Some(message) = recovery_message(engine.pager().recovery_report(), &wal_path(path)) {
+    let mut db = open_or_create(path)?;
+    if let Some(message) = recovery_message(db.engine().pager().recovery_report(), &wal_path(path))
+    {
         writeln!(std::io::stdout(), "{message}")?;
     }
     while let Some(line) = read_line()? {
@@ -119,7 +103,7 @@ pub fn run(path: &Path) -> ReplResult<()> {
         }
 
         let mut out = std::io::stdout().lock();
-        match response(line, &mut engine, tree, &mut out) {
+        match response(line, &mut db, &mut out) {
             Ok(true) => break,
             Ok(false) => {}
             Err(ReplError::Parse(err)) => err.print()?,
@@ -132,73 +116,92 @@ pub fn run(path: &Path) -> ReplResult<()> {
     Ok(())
 }
 
-fn response(
-    line: &str,
-    engine: &mut BTreeEngine,
-    tree: BTree,
-    out: &mut impl Write,
-) -> ReplResult<bool> {
-    // Raw path: `insert { ... }` keeps the JSON text intact, unlike shlex.
-    if let Some(rest) = line
-        .strip_prefix("insert")
+/// Splits the first whitespace-delimited word off `text`.
+fn take_word(text: &str) -> Option<(&str, &str)> {
+    let (word, rest) = text.trim_start().split_once(char::is_whitespace)?;
+    Some((word, rest.trim()))
+}
+
+/// Strips the command word from `line`, if `line` is that command.
+fn after_command<'l>(line: &'l str, command: &str) -> Option<&'l str> {
+    line.strip_prefix(command)
         .filter(|r| r.starts_with(char::is_whitespace))
-        && rest.trim_start().starts_with('{')
-    {
-        insert(rest.trim(), engine, tree, out)?;
+}
+
+/// Splits `command <word> <json>` without shell quoting, so the JSON keeps
+/// its spaces and quotes. Returns `None` if the line is not that command, has
+/// no word, or the rest does not start with `{`; the caller then falls back
+/// to the quoted syntax.
+fn raw_args<'l>(line: &'l str, command: &str) -> Option<(&'l str, &'l str)> {
+    let (word, json) = take_word(after_command(line, command)?)?;
+    json.starts_with('{').then_some((word, json))
+}
+
+/// Like [`raw_args`] for `command <word> <word> <json>`.
+fn raw_args2<'l>(line: &'l str, command: &str) -> Option<(&'l str, &'l str, &'l str)> {
+    let (first, rest) = take_word(after_command(line, command)?)?;
+    let (second, json) = take_word(rest)?;
+    json.starts_with('{').then_some((first, second, json))
+}
+
+fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<bool> {
+    // Raw path: the JSON text is kept intact, unlike with shlex.
+    if let Some((model, json)) = raw_args(line, "insert") {
+        insert(model, json, db, out)?;
+        return Ok(false);
+    }
+    if let Some((model, id, json)) = raw_args2(line, "replace") {
+        replace(model, id, json, db, out)?;
+        return Ok(false);
+    }
+    if let Some((name, schema)) = raw_args(line, "create-model") {
+        db.create_model(name, Some(schema))?;
+        writeln!(out, "OK")?;
         return Ok(false);
     }
     let args = shlex::split(line).ok_or(ReplError::Input(String::from("Invalid quoting")))?;
     let cli = commands::Cmd::try_parse_from(args)?;
     match cli.command {
-        commands::Command::Set { key, value } => {
-            engine.put(tree, key.as_bytes(), value.as_bytes())?;
+        commands::Command::CreateModel { name, schema } => {
+            db.create_model(&name, schema.as_deref())?;
             writeln!(out, "OK")?;
         }
-        commands::Command::Insert { json } => insert(&json, engine, tree, out)?,
-        commands::Command::Find { id } => {
+        commands::Command::DropModel { name } => {
+            db.drop_model(&name)?;
+            writeln!(out, "OK")?;
+        }
+        commands::Command::Models => {
+            db.models(|name, descriptor| {
+                match descriptor.schema {
+                    Some(schema) => writeln!(out, "{name} {}", Value::Object(schema)),
+                    None => writeln!(out, "{name}"),
+                }
+                .map_err(|e| CatalogError::Document(DocumentError::from(e)))
+            })?;
+        }
+        commands::Command::Insert { model, json } => insert(&model, &json, db, out)?,
+        commands::Command::Replace { model, id, json } => replace(&model, &id, &json, db, out)?,
+        commands::Command::Find { model, id } => {
             let id: Uuid = id.parse()?;
             let mut buf = Vec::new();
-            if engine.get(tree, id.as_bytes(), &mut buf)? {
+            if db.find(&model, id, &mut buf)? {
                 writeln!(out, "{}", DocumentRef::parse(&buf)?)?;
             } else {
                 writeln!(out, "(nil)")?;
             }
         }
-        commands::Command::Delete { key } => {
-            let message = if engine.delete(tree, key.as_bytes())? {
+        commands::Command::Delete { model, id } => {
+            let id: Uuid = id.parse()?;
+            let message = if db.delete(&model, id)? {
                 "(deleted)"
             } else {
                 "(not found)"
             };
             writeln!(out, "{message}")?;
         }
-        commands::Command::Get { key } => {
-            let mut buf = Vec::new();
-            if engine.get(tree, key.as_bytes(), &mut buf)? {
-                writeln!(out, "{}", String::from_utf8_lossy(&buf))?;
-            } else {
-                writeln!(out, "(nil)")?;
-            }
-        }
-        commands::Command::Scan => {
-            let mut cursor =
-                engine.scan(tree, Bound::Unbounded, Bound::Unbounded, Direction::Forward)?;
-            let mut value = Vec::new();
-            while let Some(key) = cursor.next_entry(Some(&mut value))? {
-                if let Some((id, doc)) = as_document(key, &value) {
-                    writeln!(out, "{id} : {doc}")?;
-                } else {
-                    writeln!(
-                        out,
-                        "{} : {}",
-                        String::from_utf8_lossy(key),
-                        String::from_utf8_lossy(&value)
-                    )?;
-                }
-            }
-        }
+        commands::Command::Scan { model } => scan(&model, db, out)?,
         commands::Command::Verify => {
-            let stats = verify_file(engine.pager(), &[tree])?;
+            let stats = db.verify()?;
             writeln!(
                 out,
                 "OK height={} entries={} node_pages={} overflow_pages={}",
@@ -206,13 +209,13 @@ fn response(
             )?;
         }
         commands::Command::Checkpoint => {
-            let before = engine.pager().wal().end();
-            engine.pager_mut().checkpoint()?;
-            let after = engine.pager().wal().end();
+            let before = db.engine().pager().wal().end();
+            db.engine_mut().pager_mut().checkpoint()?;
+            let after = db.engine().pager().wal().end();
             writeln!(out, "OK wal_bytes={before}->{after}")?;
         }
         commands::Command::Stats => {
-            let s = engine.pager().pool_stats()?;
+            let s = db.engine().pager().pool_stats()?;
             writeln!(
                 out,
                 "OK hits={} misses={} evictions={} write_backs={}",
@@ -227,13 +230,8 @@ fn response(
     Ok(false)
 }
 
-/// Inserts `json` as a new document and prints its generated `_id`.
-fn insert(
-    json: &str,
-    engine: &mut BTreeEngine,
-    tree: BTree,
-    out: &mut impl Write,
-) -> ReplResult<()> {
+/// Inserts `json` into `model` as a new document and prints its generated `_id`.
+fn insert(model: &str, json: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<()> {
     let id = Uuid::now_v7()?;
     let mut buf = Vec::new();
     let mut b = DocumentBuilder::new(&mut buf);
@@ -241,8 +239,55 @@ fn insert(
     b.uuid(id)?;
     json::parse_into(json, &mut b)?;
     b.finish()?;
-    engine.put(tree, id.as_bytes(), &buf)?;
+    db.insert(model, id, &buf)?;
     writeln!(out, "{id}")?;
+    Ok(())
+}
+
+/// Replaces the document `id` of `model` with `json` (plus that `_id`).
+///
+/// shortcut: `_id` comes as an argument because JSON input has no `$uuid`
+/// form (ADR 0009), so a JSON body cannot carry a uuid `_id`.
+fn replace(
+    model: &str,
+    id: &str,
+    json: &str,
+    db: &mut Database,
+    out: &mut impl Write,
+) -> ReplResult<()> {
+    let id: Uuid = id.parse()?;
+    let mut buf = Vec::new();
+    let mut b = DocumentBuilder::new(&mut buf);
+    b.key("_id")?;
+    b.uuid(id)?;
+    json::parse_into(json, &mut b)?;
+    b.finish()?;
+    db.replace(model, id, &buf)?;
+    writeln!(out, "OK")?;
+    Ok(())
+}
+
+/// Prints every document of `model` in `_id` order.
+fn scan(model: &str, db: &Database, out: &mut impl Write) -> ReplResult<()> {
+    let mut cursor = db.scan(
+        model,
+        Bound::Unbounded,
+        Bound::Unbounded,
+        Direction::Forward,
+    )?;
+    let mut value = Vec::new();
+    while let Some(key) = cursor.next_entry(Some(&mut value))? {
+        if let Some((id, doc)) = as_document(key, &value) {
+            writeln!(out, "{id} : {doc}")?;
+        } else {
+            writeln!(
+                out,
+                "{} : {}",
+                String::from_utf8_lossy(key),
+                String::from_utf8_lossy(&value)
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -270,10 +315,10 @@ fn read_line() -> ReplResult<Option<ReplResult<String>>> {
 mod tests {
     use super::*;
 
-    fn open_temp() -> ReplResult<(tempfile::TempDir, BTreeEngine, BTree)> {
+    fn open_temp() -> ReplResult<(tempfile::TempDir, Database)> {
         let dir = tempfile::tempdir()?;
-        let (engine, tree) = open_or_create(&dir.path().join("t.db"))?;
-        Ok((dir, engine, tree))
+        let db = open_or_create(&dir.path().join("t.db"))?;
+        Ok((dir, db))
     }
 
     /// Clippy denies `assert!` in functions that return `Result`, so tests
@@ -290,15 +335,15 @@ mod tests {
         }
     }
 
-    fn run_line(line: &str, engine: &mut BTreeEngine, tree: BTree) -> ReplResult<(bool, String)> {
+    fn run_line(line: &str, db: &mut Database) -> ReplResult<(bool, String)> {
         let mut out = Vec::new();
-        let quit = response(line, engine, tree, &mut out)?;
+        let quit = response(line, db, &mut out)?;
         let text = String::from_utf8(out).map_err(|e| ReplError::Input(e.to_string()))?;
         Ok((quit, text))
     }
 
-    fn inserted_id(line: &str, engine: &mut BTreeEngine, tree: BTree) -> ReplResult<String> {
-        Ok(run_line(line, engine, tree)?.1.trim().to_owned())
+    fn inserted_id(line: &str, db: &mut Database) -> ReplResult<String> {
+        Ok(run_line(line, db)?.1.trim().to_owned())
     }
 
     fn is_err<T>(r: &ReplResult<T>, f: impl Fn(&ReplError) -> bool) -> bool {
@@ -307,30 +352,63 @@ mod tests {
 
     #[test]
     fn insert_then_find() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        let id = inserted_id("insert '{\"a\":1}'", &mut engine, tree)?;
+        let (_dir, mut db) = open_temp()?;
+        check_eq(&run_line("create-model users", &mut db)?.1, &"OK\n")?;
+        let id = inserted_id("insert users '{\"a\":1}'", &mut db)?;
         check_eq(
-            &run_line(&format!("find {id}"), &mut engine, tree)?.1,
+            &run_line(&format!("find users {id}"), &mut db)?.1,
             &format!("{{\"_id\":{{\"$uuid\":\"{id}\"}},\"a\":1}}\n"),
         )?;
         Ok(())
     }
 
     #[test]
-    fn insert_unquoted_json() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        let id = inserted_id("insert { \"foo\" : \"a b\" }", &mut engine, tree)?;
+    fn insert_raw_json_with_spaces() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model users", &mut db)?;
+        let id = inserted_id("insert users { \"foo\" : \"a b\" }", &mut db)?;
         check_eq(
-            &run_line(&format!("find {id}"), &mut engine, tree)?.1,
+            &run_line(&format!("find users {id}"), &mut db)?.1,
             &format!("{{\"_id\":{{\"$uuid\":\"{id}\"}},\"foo\":\"a b\"}}\n"),
         )?;
         Ok(())
     }
 
     #[test]
+    fn create_model_raw_schema_with_spaces() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        let schema = r#"{ "type" : "object", "required" : ["name"] }"#;
+        run_line(&format!("create-model users {schema}"), &mut db)?;
+        let listed = run_line("models", &mut db)?.1;
+        check_eq(&listed.starts_with("users {"), &true)?;
+        let r = run_line("insert users '{\"a\":1}'", &mut db);
+        check_eq(
+            &is_err(&r, |e| {
+                matches!(e, ReplError::Catalog(CatalogError::Validation { .. }))
+            }),
+            &true,
+        )?;
+        run_line("insert users { \"name\" : \"ada\" }", &mut db)?;
+        Ok(())
+    }
+
+    #[test]
+    fn models_lists_in_name_order() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        check_eq(&run_line("models", &mut db)?.1, &"")?;
+        run_line("create-model b", &mut db)?;
+        run_line("create-model a", &mut db)?;
+        check_eq(&run_line("models", &mut db)?.1, &"a\nb\n")?;
+        run_line("drop-model a", &mut db)?;
+        check_eq(&run_line("models", &mut db)?.1, &"b\n")?;
+        Ok(())
+    }
+
+    #[test]
     fn insert_with_user_id_fails() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        let r = run_line("insert '{\"_id\":1}'", &mut engine, tree);
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        let r = run_line("insert m '{\"_id\":1}'", &mut db);
         check_eq(
             &is_err(&r, |e| {
                 matches!(e, ReplError::Document(DocumentError::DuplicateKey))
@@ -342,9 +420,10 @@ mod tests {
 
     #[test]
     fn insert_bad_json_fails() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        for line in ["insert '{'", "insert '[1]'"] {
-            let r = run_line(line, &mut engine, tree);
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        for line in ["insert m '{'", "insert m '[1]'"] {
+            let r = run_line(line, &mut db);
             check_eq(
                 &is_err(&r, |e| {
                     matches!(e, ReplError::Document(DocumentError::Json(_)))
@@ -356,18 +435,34 @@ mod tests {
     }
 
     #[test]
-    fn find_unknown_and_malformed_id() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
+    fn unknown_model_is_catalog_error() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        let r = run_line("insert nope '{\"a\":1}'", &mut db);
         check_eq(
-            &run_line(
-                "find 00000000-0000-7000-8000-000000000000",
-                &mut engine,
-                tree,
-            )?
-            .1,
+            &is_err(&r, |e| {
+                matches!(e, ReplError::Catalog(CatalogError::ModelNotFound))
+            }),
+            &true,
+        )?;
+        let r = run_line("scan nope", &mut db);
+        check_eq(
+            &is_err(&r, |e| {
+                matches!(e, ReplError::Catalog(CatalogError::ModelNotFound))
+            }),
+            &true,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn find_unknown_and_malformed_id() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        check_eq(
+            &run_line("find m 00000000-0000-7000-8000-000000000000", &mut db)?.1,
             &"(nil)\n",
         )?;
-        let r = run_line("find nope", &mut engine, tree);
+        let r = run_line("find m nope", &mut db);
         check_eq(
             &is_err(&r, |e| {
                 matches!(e, ReplError::Document(DocumentError::BadUuid))
@@ -378,136 +473,157 @@ mod tests {
     }
 
     #[test]
-    fn scan_prints_documents_as_json() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        run_line("set k v", &mut engine, tree)?;
-        let id = inserted_id("insert '{\"a\":1}'", &mut engine, tree)?;
-        let text = run_line("scan", &mut engine, tree)?.1;
-        let doc = format!("{id} : {{\"_id\":{{\"$uuid\":\"{id}\"}},\"a\":1}}\n");
-        check_eq(&text.contains("k : v\n"), &true)?;
-        check_eq(&text.contains(&doc), &true)?;
-        Ok(())
-    }
-
-    #[test]
-    fn large_document_uses_overflow() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        let big = "x".repeat(10_000);
-        let id = inserted_id(&format!("insert '{{\"s\":\"{big}\"}}'"), &mut engine, tree)?;
-        let found = run_line(&format!("find {id}"), &mut engine, tree)?.1;
-        check_eq(&found.contains(&big), &true)?;
-        let v = run_line("verify", &mut engine, tree)?.1;
-        check_eq(&v.contains("overflow_pages=0"), &false)?;
-        Ok(())
-    }
-
-    #[test]
-    fn get_missing_key_is_nil() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
+    fn replace_then_find() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        let id = inserted_id("insert m '{\"a\":1}'", &mut db)?;
         check_eq(
-            &run_line("get hola", &mut engine, tree)?,
-            &(false, String::from("(nil)\n")),
+            &run_line(&format!("replace m {id} {{ \"a\" : 2 }}"), &mut db)?.1,
+            &"OK\n",
         )?;
-        Ok(())
-    }
-
-    #[test]
-    fn set_then_get() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        check_eq(&run_line("set hola mundo", &mut engine, tree)?.1, &"OK\n")?;
-        check_eq(&run_line("get hola", &mut engine, tree)?.1, &"mundo\n")?;
-        Ok(())
-    }
-
-    #[test]
-    fn quoted_key_with_space() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        run_line("set \"con espacio\" valor", &mut engine, tree)?;
         check_eq(
-            &run_line("get \"con espacio\"", &mut engine, tree)?.1,
-            &"valor\n",
+            &run_line(&format!("find m {id}"), &mut db)?.1,
+            &format!("{{\"_id\":{{\"$uuid\":\"{id}\"}},\"a\":2}}\n"),
+        )?;
+        let r = run_line(
+            "replace m 00000000-0000-7000-8000-000000000000 '{\"a\":3}'",
+            &mut db,
+        );
+        check_eq(
+            &is_err(&r, |e| {
+                matches!(e, ReplError::Catalog(CatalogError::NotFound))
+            }),
+            &true,
+        )?;
+        let r = run_line("replace m nope '{\"a\":3}'", &mut db);
+        check_eq(
+            &is_err(&r, |e| {
+                matches!(e, ReplError::Document(DocumentError::BadUuid))
+            }),
+            &true,
         )?;
         Ok(())
     }
 
     #[test]
     fn delete_twice() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        run_line("set hola mundo", &mut engine, tree)?;
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        let id = inserted_id("insert m '{\"a\":1}'", &mut db)?;
         check_eq(
-            &run_line("delete hola", &mut engine, tree)?.1,
+            &run_line(&format!("delete m {id}"), &mut db)?.1,
             &"(deleted)\n",
         )?;
         check_eq(
-            &run_line("delete hola", &mut engine, tree)?.1,
+            &run_line(&format!("delete m {id}"), &mut db)?.1,
             &"(not found)\n",
         )?;
         Ok(())
     }
 
     #[test]
-    fn exit_quits() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
+    fn scan_prints_documents_in_id_order() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        let a = inserted_id("insert m '{\"a\":1}'", &mut db)?;
+        let b = inserted_id("insert m '{\"a\":2}'", &mut db)?;
+        // UUID v7 ids grow with time, so scan order is insertion order.
         check_eq(
-            &run_line("exit", &mut engine, tree)?,
-            &(true, String::new()),
+            &run_line("scan m", &mut db)?.1,
+            &format!(
+                "{a} : {{\"_id\":{{\"$uuid\":\"{a}\"}},\"a\":1}}\n\
+                 {b} : {{\"_id\":{{\"$uuid\":\"{b}\"}},\"a\":2}}\n"
+            ),
         )?;
         Ok(())
     }
 
     #[test]
+    fn large_document_uses_overflow() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        let big = "x".repeat(10_000);
+        let id = inserted_id(&format!("insert m '{{\"s\":\"{big}\"}}'"), &mut db)?;
+        check_eq(
+            &run_line(&format!("find m {id}"), &mut db)?.1.contains(&big),
+            &true,
+        )?;
+        check_eq(
+            &run_line("verify", &mut db)?.1.contains("overflow_pages=0"),
+            &false,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_arguments_are_parse_errors() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        for line in [
+            "create-model",
+            "drop-model",
+            "insert",
+            "insert m",
+            "replace",
+            "replace m",
+            "replace m 00000000-0000-7000-8000-000000000000",
+            "find",
+            "find m",
+            "delete",
+            "delete m",
+            "scan",
+        ] {
+            let r = run_line(line, &mut db);
+            check_eq(&is_err(&r, |e| matches!(e, ReplError::Parse(_))), &true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn removed_key_value_commands_are_parse_errors() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        for line in ["get a", "set a 1"] {
+            let r = run_line(line, &mut db);
+            check_eq(&is_err(&r, |e| matches!(e, ReplError::Parse(_))), &true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exit_quits() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        check_eq(&run_line("exit", &mut db)?, &(true, String::new()))?;
+        Ok(())
+    }
+
+    #[test]
     fn invalid_command_is_parse_error() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        let result = run_line("foo", &mut engine, tree);
+        let (_dir, mut db) = open_temp()?;
+        let result = run_line("foo", &mut db);
         check_eq(&matches!(result, Err(ReplError::Parse(_))), &true)?;
         Ok(())
     }
 
     #[test]
     fn unclosed_quote_is_input_error() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        let result = run_line("get \"abc", &mut engine, tree);
+        let (_dir, mut db) = open_temp()?;
+        let result = run_line("find m \"abc", &mut db);
         check_eq(&matches!(result, Err(ReplError::Input(_))), &true)?;
         Ok(())
     }
 
     #[test]
-    fn scan_is_sorted() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        for line in ["set b 2", "set a 1", "set c 3"] {
-            run_line(line, &mut engine, tree)?;
-        }
-        check_eq(
-            &run_line("scan", &mut engine, tree)?.1,
-            &"a : 1\nb : 2\nc : 3\n",
-        )?;
-        Ok(())
-    }
-
-    #[test]
     fn verify_reports_entries() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
+        let (_dir, mut db) = open_temp()?;
+        // Only the catalog tree, with no models.
         check_eq(
-            &run_line("verify", &mut engine, tree)?.1,
+            &run_line("verify", &mut db)?.1,
             &"OK height=1 entries=0 node_pages=1 overflow_pages=0\n",
         )?;
-        for line in ["set a 1", "set b 2", "set c 3"] {
-            run_line(line, &mut engine, tree)?;
-        }
-        check_eq(
-            &run_line("verify", &mut engine, tree)?.1,
-            &"OK height=1 entries=3 node_pages=1 overflow_pages=0\n",
-        )?;
-        Ok(())
-    }
-
-    #[test]
-    fn verify_counts_overflow_pages() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        run_line(&format!("set big {}", "x".repeat(5000)), &mut engine, tree)?;
-        let text = run_line("verify", &mut engine, tree)?.1;
-        check_eq(&text.contains("entries=1 "), &true)?;
-        check_eq(&text.contains("overflow_pages=0"), &false)?;
+        run_line("create-model m", &mut db)?;
+        run_line("insert m '{\"a\":1}'", &mut db)?;
+        let text = run_line("verify", &mut db)?.1;
+        // One catalog entry plus one document, in two node pages.
+        check_eq(&text.contains("entries=2 node_pages=2 "), &true)?;
         Ok(())
     }
 
@@ -515,56 +631,53 @@ mod tests {
     fn data_persists_after_reopen() -> ReplResult<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("t.db");
-        let (mut engine, tree) = open_or_create(&path)?;
-        run_line("set hola mundo", &mut engine, tree)?;
-        drop(engine);
-        let (mut engine, tree) = open_or_create(&path)?;
-        check_eq(&run_line("get hola", &mut engine, tree)?.1, &"mundo\n")?;
-        Ok(())
-    }
-
-    #[test]
-    fn key_too_large_is_engine_error() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        let line = format!("set {} v", "k".repeat(100_000));
-        let result = run_line(&line, &mut engine, tree);
+        let mut db = open_or_create(&path)?;
+        run_line("create-model m", &mut db)?;
+        let id = inserted_id("insert m '{\"a\":1}'", &mut db)?;
+        drop(db);
+        let mut db = open_or_create(&path)?;
         check_eq(
-            &matches!(
-                result,
-                Err(ReplError::Engine(BTreeError::KeyTooLarge { .. }))
-            ),
+            &run_line(&format!("find m {id}"), &mut db)?
+                .1
+                .contains("\"a\":1"),
             &true,
         )?;
         Ok(())
     }
 
     #[test]
-    fn set_does_not_checkpoint() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        run_line("set a 1", &mut engine, tree)?;
-        check_eq(&(engine.pager().wal().end() > 32), &true)?;
+    fn insert_does_not_checkpoint() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        check_eq(&(db.engine().pager().wal().end() > 32), &true)?;
         Ok(())
     }
 
     #[test]
     fn checkpoint_empties_wal() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        run_line("set a 1", &mut engine, tree)?;
-        let before = engine.pager().wal().end();
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        let id = inserted_id("insert m '{\"a\":1}'", &mut db)?;
+        let before = db.engine().pager().wal().end();
         check_eq(
-            &run_line("checkpoint", &mut engine, tree)?.1,
+            &run_line("checkpoint", &mut db)?.1,
             &format!("OK wal_bytes={before}->32\n"),
         )?;
-        check_eq(&engine.pager().wal().end(), &32)?;
-        check_eq(&run_line("get a", &mut engine, tree)?.1, &"1\n")?;
+        check_eq(&db.engine().pager().wal().end(), &32)?;
+        check_eq(
+            &run_line(&format!("find m {id}"), &mut db)?
+                .1
+                .contains("\"a\":1"),
+            &true,
+        )?;
         Ok(())
     }
 
     #[test]
     fn checkpoint_on_empty_wal_is_noop() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
+        let (_dir, mut db) = open_temp()?;
         check_eq(
-            &run_line("checkpoint", &mut engine, tree)?.1,
+            &run_line("checkpoint", &mut db)?.1,
             &"OK wal_bytes=32->32\n",
         )?;
         Ok(())
@@ -572,14 +685,14 @@ mod tests {
 
     #[test]
     fn stats_counts_pool_hits() -> ReplResult<()> {
-        let (_dir, mut engine, tree) = open_temp()?;
-        run_line("set a 1", &mut engine, tree)?;
-        let before = engine.pager().pool_stats()?;
-        run_line("get a", &mut engine, tree)?;
-        let after = engine.pager().pool_stats()?;
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        let before = db.engine().pager().pool_stats()?;
+        run_line("scan m", &mut db)?;
+        let after = db.engine().pager().pool_stats()?;
         check_eq(&(after.hits > before.hits), &true)?;
         check_eq(
-            &run_line("stats", &mut engine, tree)?.1,
+            &run_line("stats", &mut db)?.1,
             &format!(
                 "OK hits={} misses={} evictions={} write_backs={}\n",
                 after.hits, after.misses, after.evictions, after.write_backs
@@ -592,22 +705,24 @@ mod tests {
     fn reopen_recovers_uncheckpointed_ops() -> ReplResult<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("t.db");
-        let (mut engine, tree) = open_or_create(&path)?;
-        run_line("set a 1", &mut engine, tree)?;
-        run_line("set b 2", &mut engine, tree)?;
+        let mut db = open_or_create(&path)?;
+        run_line("create-model m", &mut db)?;
+        let id = inserted_id("insert m '{\"a\":1}'", &mut db)?;
         let copy_dir = tempfile::tempdir()?;
         let copy = copy_dir.path().join("c.db");
         std::fs::copy(&path, &copy)?;
         std::fs::copy(wal_path(&path), wal_path(&copy))?;
-        drop(engine);
+        drop(db);
 
-        let (mut engine, tree) = open_or_create(&copy)?;
-        check_eq(&engine.pager().recovery_report().records, &2)?;
-        check_eq(&run_line("get b", &mut engine, tree)?.1, &"2\n")?;
+        let mut db = open_or_create(&copy)?;
+        check_eq(&db.engine().pager().recovery_report().records, &2)?;
         check_eq(
-            &run_line("verify", &mut engine, tree)?.1.starts_with("OK"),
+            &run_line(&format!("find m {id}"), &mut db)?
+                .1
+                .contains("\"a\":1"),
             &true,
         )?;
+        check_eq(&run_line("verify", &mut db)?.1.starts_with("OK"), &true)?;
         Ok(())
     }
 
@@ -647,6 +762,28 @@ mod tests {
         std::fs::write(wal_path(&path), b"junk")?;
         let result = open_or_create(&path);
         check_eq(&matches!(result, Err(ReplError::StaleWal { .. })), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pre_catalog_file_reports_no_catalog() -> ReplResult<()> {
+        use storage_engine_rs::storage::btree::BTree;
+        use storage_engine_rs::storage::pager::disk::Pager;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("old.db");
+        let mut pager = Pager::create(&path, PagerOptions::default())?;
+        BTree::create(&mut pager)?;
+        pager.sync()?;
+        drop(pager);
+
+        let result = open_or_create(&path);
+        check_eq(
+            &matches!(result, Err(ReplError::Catalog(CatalogError::NoCatalog))),
+            &true,
+        )?;
+        let message = result.err().map_or_else(String::new, |e| e.to_string());
+        check_eq(&message.contains("start a new file"), &true)?;
         Ok(())
     }
 }

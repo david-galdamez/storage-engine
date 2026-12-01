@@ -184,7 +184,8 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | Files                 | One file per database, fixed-size pages               |
 | Durability            | WAL + crash recovery                                  |
 | Data model            | Database → Models (collections) → Documents           |
-| Validation            | Per-model validation rules                            |
+| Catalog | Catalog B+Tree at page 1 (`catalog_root`) maps model names to descriptors (root page, optional schema); one B+Tree per model (ADR 0010) |
+| Validation            | Per-model JSON Schema subset (ten type names), checked on insert and replace, fixed at creation (ADR 0011) |
 | Document format       | Custom binary format, in-place field access           |
 | Document `_id`        | UUID                                                  |
 | Query language        | JSON filters (MongoDB-style), aggregations in scope   |
@@ -199,7 +200,7 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | Compaction | Live cells copied to a scratch buffer, then rewritten in logical order (ADR 0004) |
 | B+Tree node format | Leaf/internal/overflow page types over the slotted layout, stable root page id, right leaf links only, whole values in overflow chains, file header v2 with `catalog_root` (ADR 0005) |
 | WAL and recovery | Separate `<db>-wal` file, one record of full page images per operation (`Pager::atomic`; B+Tree `create`/`put`/`delete` are one operation each), redo only, no-steal/no-force, `lsn = base_lsn + WAL offset`, checkpoint past 4 MiB, on `sync()`, after recovery and on drop (ADR 0006, ADR 0005 amendment 5) |
-| REPL storage | REPL data in a B+Tree file (`repl.db` by default), tree fixed at page 1 until the catalog (Phase 6); in-memory store removed; writes are durable through the WAL (no checkpoint per write), `checkpoint` command, recovery reported on open, a `-wal` without its database is refused (`StaleWal`) |
+| REPL storage | REPL data in a database file (`repl.db` by default) with the catalog at page 1; models are found by name (`create-model`, `drop-model`, `insert`, `replace` takes an id, `find`, `delete`, `scan`); `set`/`get` removed; in-memory store removed; writes are durable through the WAL (no checkpoint per write), `checkpoint` command, recovery reported on open, a `-wal` without its database is refused (`StaleWal`) |
 | Buffer pool | CLOCK page cache inside the pager, 1024 frames by default (`set_pool_capacity`, 0 = no cache), copy-out reads, committed pages written back on eviction or checkpoint, uncommitted pages stay in the op map (no-steal), `RefCell` until Phase 9 (ADR 0007) |
 | Document format | Version byte + container (u32 len, u32 count, 15-byte entries, key area, value area), keys sorted, LE except UUID, 10 types, 16 MiB / depth 100 limits, eager parse then borrowed reads; `_id` UUID v7 as the 16-byte B+Tree key and inside the document (ADR 0008) |
 | JSON input | serde_json streaming visitor into DocumentBuilder, no tree; hand-written output with $uuid/$binary/$date/$float (ADR 0009) |

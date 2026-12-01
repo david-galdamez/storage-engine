@@ -8,11 +8,12 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 5 are done: an on-disk pager with a buffer pool, a
+> **Status:** Phases 0 to 6 are done: an on-disk pager with a buffer pool, a
 > persistent B+Tree behind a `StorageEngine` trait, a write-ahead log that
-> makes every B+Tree operation atomic and durable across crashes, and a binary
-> document format with a UUID v7 `_id` and JSON input and output, tested through
-> a REPL. Nothing here is production-ready. The project has no final name yet.
+> makes every B+Tree operation atomic and durable across crashes, a binary
+> document format with a UUID v7 `_id` and JSON input and output, and a catalog
+> of models with per-model validation schemas, tested through a REPL. Nothing here is
+> production-ready. The project has no final name yet.
 
 ---
 
@@ -69,6 +70,35 @@ to write:
 
 Aggregations (`$match`, `$group`, `$sort`, `$project`, ...) are in scope.
 
+### Validation
+
+A model can have a validation schema, given when it is created. Insert and
+replace reject a document that does not match it. The schema is a small subset
+of JSON Schema (ADR 0011):
+
+- `type`: one type name, or a list (`["string", "null"]`). The names are the
+  ten types in the table above: `null`, `bool`, `int64`, `float64`, `string`,
+  `binary`, `array`, `object`, `uuid`, `datetime`.
+- `required`: field names that must exist. A field set to `null` is present.
+- `properties`: a schema for each named field. Nest them for nested fields.
+- `additionalProperties`: `false` rejects fields that are not in `properties`.
+- `items`: a schema for every element of an array.
+
+The root type must be `object`. `_id` is always allowed and cannot appear in
+`properties` or `required`. Unknown keywords and type names are rejected when
+the model is created. The schema is fixed after creation, and existing
+documents are not checked again. Ranges, enums, patterns and lengths are not
+supported yet.
+
+```
+$ create-model users {"type":"object","required":["name"],"properties":{"name":{"type":"string"},"age":{"type":["int64","null"]}},"additionalProperties":false}
+OK
+$ insert users {"name":"Ada","age":36}
+<uuid>
+$ insert users {"name":"Bob","age":"old"}
+Catalog error: Document does not match the schema at 'age': type does not match
+```
+
 ## Architecture
 
 ```
@@ -107,7 +137,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 3     | Write-ahead log (WAL) and crash recovery                                  | Done        |
 | 4     | Buffer pool / page cache                                                  | Done        |
 | 5     | Binary document format with in-place field access, UUID `_id`             | Done        |
-| 6     | Databases, models (collections), catalog and per-model validation         | Planned     |
+| 6     | Databases, models (collections), catalog and per-model validation         | Done        |
 | 7     | Query engine: JSON filters and projections                                | Planned     |
 | 8     | Secondary indexes: single-field, compound, unique                         | Planned     |
 | 9     | ACID transactions (concurrency control: MVCC vs. locking, to be decided)  | Planned     |
@@ -124,34 +154,49 @@ cargo build
 cargo run -- [path]   # starts the test REPL (default file: repl.db)
 ```
 
-REPL commands. Data is stored in a B+Tree file (`repl.db` by default, or the
+REPL commands. Data is stored in a database file (`repl.db` by default, or the
 path given as argument) plus its write-ahead log `<path>-wal`, and persists
-between runs:
+between runs. The file holds a catalog at page 1 that maps model names to
+their trees:
 
 ```
-$ set <key> <value>
-$ get <key>
-$ delete <key>
-$ insert <json>
-$ find <uuid>
-$ scan
+$ create-model <name> [<schema json>]
+$ drop-model <name>
+$ models
+$ insert <model> <json>
+$ replace <model> <id> <json>
+$ find <model> <id>
+$ delete <model> <id>
+$ scan <model>
 $ verify
 $ checkpoint
 $ stats
 $ exit
 ```
 
-`insert <json>` stores a JSON object as a new document under a generated UUID v7
-`_id` and prints that `_id`. When the JSON starts with `{`, the rest of the line
-is taken as raw JSON, so `insert {"a": 1}` needs no quoting; `insert '{...}'`
-also works. `find <uuid>` prints the document as JSON, or `(nil)`. `scan` prints
-an entry whose key is a UUID and whose value is a document as `<uuid> : <json>`.
+`create-model` makes an empty model, with an optional schema (see
+[Validation](#validation)). `drop-model` removes a model and all its documents.
+`models` prints each model name, followed by its schema when it has one.
 
-`verify` checks the tree invariants that can be read from the file and that
-each page of the file is in the tree or on the free list. It prints `OK height=.. entries=.. node_pages=.. overflow_pages=..`.
+`insert <model> <json>` stores a JSON object as a new document under a generated
+UUID v7 `_id` and prints that `_id`. `replace <model> <id> <json>` replaces the
+document with that `_id` and prints `OK`. The `_id` is an argument because JSON
+input has no `$uuid` form. `find <model> <id>` prints the document as JSON, or
+`(nil)`. `delete <model> <id>` prints `(deleted)` or `(not found)`. `scan <model>`
+prints every document in `_id` order as `<uuid> : <json>`, with `_id` in its
+`{"$uuid"}` form inside the JSON.
 
-Each `set` and `delete` is one atomic operation: when it prints `OK`, the change
-is durable in the WAL. `checkpoint` writes the logged operations into the
+When the JSON starts with `{`, the rest of the line is taken as raw JSON, so
+`insert users {"a": 1}` needs no quoting; `insert users '{...}'` also works.
+
+`verify` checks the tree invariants of the catalog and of every model, and that
+each page of the file is in a tree or on the free list. It prints `OK height=.. entries=.. node_pages=.. overflow_pages=..`.
+A `repl.db` written before Phase 6 has no catalog and is refused with
+`NoCatalog`.
+
+Each change (`create-model`, `drop-model`, `insert`, `replace` and `delete`) is
+one atomic operation: when the REPL shows its result, the change is durable in
+the WAL. `checkpoint` writes the logged operations into the
 database file and empties the WAL; it prints `OK wal_bytes=X->Y`. A clean `exit`
 checkpoints too. If the REPL is killed, the next start replays the WAL and
 prints `recovered N operations (M pages) from <path>-wal`. Keep the `-wal` file
