@@ -4,10 +4,12 @@
 //! This layer sits above `storage` and `document` and does not change the
 //! pager, the WAL or the engine trait.
 
+pub mod database;
 pub mod descriptor;
 pub mod error;
 pub mod name;
 pub mod schema;
 
+pub use database::Database;
 pub use error::CatalogError;
 pub use name::{MAX_NAME_LEN, ModelName};

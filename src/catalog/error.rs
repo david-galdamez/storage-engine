@@ -35,4 +35,16 @@ pub enum CatalogError {
     /// A document error, for example malformed schema JSON given to a model.
     #[error(transparent)]
     Document(#[from] crate::document::DocumentError),
+    /// A pager error.
+    #[error(transparent)]
+    Pager(#[from] crate::storage::pager::error::PagerError),
+    /// A B+Tree error.
+    #[error(transparent)]
+    Engine(#[from] crate::storage::btree::error::BTreeError),
+    /// A model with this name already exists.
+    #[error("Model already exists")]
+    ModelExists,
+    /// The file has pages but no catalog (ADR 0010, option 8).
+    #[error("File written before Phase 6: start a new file")]
+    NoCatalog,
 }
