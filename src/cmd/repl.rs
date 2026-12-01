@@ -103,6 +103,15 @@ pub fn run(path: &Path) -> ReplResult<()> {
         writeln!(std::io::stdout(), "{message}")?;
     }
     while let Some(line) = read_line()? {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "{err}")?;
+                out.flush()?;
+                continue;
+            }
+        };
         let line = line.trim();
 
         if line.is_empty() {
@@ -243,15 +252,18 @@ fn as_document<'a>(key: &[u8], value: &'a [u8]) -> Option<(Uuid, DocumentRef<'a>
     Some((id, DocumentRef::parse(value).ok()?))
 }
 
-/// Reads one line from stdin. Returns `None` at end of input.
-fn read_line() -> ReplResult<Option<String>> {
+/// Reads one line from stdin. Returns `None` at end of input; a line that is
+/// not valid UTF-8 comes back as an inner error so the REPL can go on.
+fn read_line() -> ReplResult<Option<ReplResult<String>>> {
     write!(std::io::stdout(), "$ ")?;
     std::io::stdout().flush()?;
-    let mut buffer = String::new();
-    if std::io::stdin().lock().read_line(&mut buffer)? == 0 {
+    let mut buffer = Vec::new();
+    if std::io::stdin().lock().read_until(b'\n', &mut buffer)? == 0 {
         return Ok(None);
     }
-    Ok(Some(buffer))
+    Ok(Some(String::from_utf8(buffer).map_err(|_| {
+        ReplError::Input(String::from("line is not valid UTF-8"))
+    })))
 }
 
 #[cfg(test)]
