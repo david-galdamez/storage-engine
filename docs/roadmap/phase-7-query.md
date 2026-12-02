@@ -370,7 +370,7 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
 | 5 | Filter check | `query/filter.rs`: `Filter::new` | Ch. 1 Query processor | Done |
 | 6 | Filter evaluation | `Filter::matches` | — | Done |
 | 7 | Projection | `query/projection.rs` | — | Done |
-| 8 | Planner and executor | `query/{plan,exec}.rs`: `plan`, `find`, `count` | Ch. 1 Data Files and Index Files; Ch. 2 B-Tree Basics | Planned |
+| 8 | Planner and executor | `query/{plan,exec}.rs`: `plan`, `find`, `count` | Ch. 1 Data Files and Index Files; Ch. 2 B-Tree Basics | Done |
 | 9 | REPL | `query`, `count`, `explain`; `insert`/`replace` use Extended JSON | — | Planned |
 | 10 | Docs | ADRs accepted, README, AGENTS.md section 9 | — | Planned |
 

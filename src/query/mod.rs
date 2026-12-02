@@ -5,8 +5,10 @@
 //! the document format or the `StorageEngine` trait.
 
 pub mod error;
+pub mod exec;
 pub mod filter;
 pub mod path;
+pub mod plan;
 pub mod projection;
 
 pub use error::QueryError;
