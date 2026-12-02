@@ -368,7 +368,7 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
 | 3 | Builder copy | `DocumentBuilder::value` | — | Done |
 | 4 | Query skeleton and paths | `query/{mod,error,path}.rs`, `visit_path` with fan-out | — | Done |
 | 5 | Filter check | `query/filter.rs`: `Filter::new` | Ch. 1 Query processor | Done |
-| 6 | Filter evaluation | `Filter::matches` | — | Planned |
+| 6 | Filter evaluation | `Filter::matches` | — | Done |
 | 7 | Projection | `query/projection.rs` | — | Planned |
 | 8 | Planner and executor | `query/{plan,exec}.rs`: `plan`, `find`, `count` | Ch. 1 Data Files and Index Files; Ch. 2 B-Tree Basics | Planned |
 | 9 | REPL | `query`, `count`, `explain`; `insert`/`replace` use Extended JSON | — | Planned |

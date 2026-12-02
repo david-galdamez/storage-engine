@@ -11,8 +11,12 @@
 //! `String` only on failure. Recursion is bounded by the document depth
 //! (`MAX_DEPTH`).
 
-use super::path::FieldPath;
+use std::cmp::Ordering;
+use std::ops::ControlFlow;
+
+use super::path::{FieldPath, visit_path};
 use super::{MAX_FILTER_CLAUSES, MAX_IN_LEN, QueryError};
+use crate::document::order::{bracket, compare};
 use crate::document::{ObjectRef, TYPE_NAMES, Value};
 
 /// One step of a filter location.
@@ -73,6 +77,162 @@ impl<'f> Filter<'f> {
     pub const fn root(&self) -> ObjectRef<'f> {
         self.root
     }
+}
+
+impl Filter<'_> {
+    /// True when `doc` satisfies the filter (ADR 0012, sections 2 and 3).
+    ///
+    /// Never fails and never allocates. The grammar was checked by
+    /// [`Filter::new`]; a clause that cannot be evaluated counts as false.
+    /// Recursion is bounded by the filter depth.
+    #[must_use]
+    pub fn matches(&self, doc: ObjectRef<'_>) -> bool {
+        match_filter(self.root, doc)
+    }
+}
+
+/// Comparison operators that share one evaluation path.
+#[derive(Clone, Copy)]
+enum Cmp {
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl Cmp {
+    fn from_op(op: &str) -> Option<Self> {
+        Some(match op {
+            "$eq" | "$ne" => Self::Eq,
+            "$gt" => Self::Gt,
+            "$gte" => Self::Gte,
+            "$lt" => Self::Lt,
+            "$lte" => Self::Lte,
+            _ => return None,
+        })
+    }
+
+    const fn accepts(self, o: Ordering) -> bool {
+        match self {
+            Self::Eq => o.is_eq(),
+            Self::Gt => o.is_gt(),
+            Self::Gte => o.is_ge(),
+            Self::Lt => o.is_lt(),
+            Self::Lte => o.is_le(),
+        }
+    }
+}
+
+fn match_filter(filter: ObjectRef<'_>, doc: ObjectRef<'_>) -> bool {
+    (&filter).into_iter().all(|(key, value)| match key {
+        "$and" => branches(value).all(|f| match_filter(f, doc)),
+        "$or" => branches(value).any(|f| match_filter(f, doc)),
+        "$nor" => !branches(value).any(|f| match_filter(f, doc)),
+        _ => match_field(key, value, doc),
+    })
+}
+
+/// The filter objects of a logical array (non-objects are skipped).
+fn branches(value: Value<'_>) -> impl Iterator<Item = ObjectRef<'_>> {
+    let items = match value {
+        Value::Array(a) => Some(a),
+        _ => None,
+    };
+    items
+        .into_iter()
+        .flat_map(|a| a.iter())
+        .filter_map(|v| match v {
+            Value::Object(o) => Some(o),
+            _ => None,
+        })
+}
+
+/// A field clause: a literal means `$eq`; an operator object means all its
+/// operators hold. A `$`-free object (even `{}`) is a literal.
+fn match_field(key: &str, value: Value<'_>, doc: ObjectRef<'_>) -> bool {
+    let Ok(path) = FieldPath::parse(key) else {
+        return false;
+    };
+    match value {
+        Value::Object(o) if is_operator_object(o) => ops_hold(path, o, doc),
+        lit => any_branch(doc, path, |b| cmp_branch(b, lit, Cmp::Eq)),
+    }
+}
+
+fn is_operator_object(o: ObjectRef<'_>) -> bool {
+    (&o).into_iter().any(|(k, _)| k.starts_with('$'))
+}
+
+fn ops_hold(path: FieldPath<'_>, ops: ObjectRef<'_>, doc: ObjectRef<'_>) -> bool {
+    (&ops)
+        .into_iter()
+        .all(|(op, arg)| op_holds(path, op, arg, doc))
+}
+
+fn any_branch<'d>(
+    doc: ObjectRef<'d>,
+    path: FieldPath<'_>,
+    mut f: impl FnMut(Option<Value<'d>>) -> bool,
+) -> bool {
+    visit_path(doc, path, &mut |b| {
+        if f(b) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+fn op_holds(path: FieldPath<'_>, op: &str, arg: Value<'_>, doc: ObjectRef<'_>) -> bool {
+    match op {
+        "$eq" | "$gt" | "$gte" | "$lt" | "$lte" => {
+            Cmp::from_op(op).is_some_and(|c| any_branch(doc, path, |b| cmp_branch(b, arg, c)))
+        }
+        "$ne" => !op_holds(path, "$eq", arg, doc),
+        "$in" => match arg {
+            Value::Array(list) => any_branch(doc, path, |b| {
+                list.iter().any(|lit| cmp_branch(b, lit, Cmp::Eq))
+            }),
+            _ => false,
+        },
+        "$nin" => !op_holds(path, "$in", arg, doc),
+        "$exists" => match arg {
+            Value::Bool(want) => any_branch(doc, path, |b| b.is_some()) == want,
+            _ => false,
+        },
+        "$type" => any_branch(doc, path, |b| b.is_some_and(|v| type_matches(v, arg))),
+        "$not" => match arg {
+            Value::Object(inner) => !ops_hold(path, inner, doc),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// One branch against a literal: the value, or any element one level down
+/// when it is an array. A missing branch acts like `null` for the operators
+/// that include equality.
+fn cmp_branch(branch: Option<Value<'_>>, lit: Value<'_>, c: Cmp) -> bool {
+    let hit = |v: Value<'_>| bracket(&v) == bracket(&lit) && c.accepts(compare(v, lit));
+    match branch {
+        None => matches!(lit, Value::Null) && matches!(c, Cmp::Eq | Cmp::Gte | Cmp::Lte),
+        Some(Value::Array(a)) => hit(Value::Array(a)) || a.iter().any(hit),
+        Some(v) => hit(v),
+    }
+}
+
+/// `$type` against a value and, for an array, its elements.
+fn type_matches(v: Value<'_>, arg: Value<'_>) -> bool {
+    let named = |v: &Value<'_>| match arg {
+        Value::String(n) => v.type_name() == n,
+        Value::Array(names) => names
+            .iter()
+            .any(|n| matches!(n, Value::String(n) if v.type_name() == n)),
+        _ => false,
+    };
+    named(&v) || matches!(v, Value::Array(a) if a.iter().any(|e| named(&e)))
 }
 
 /// Counts one clause; fails when the limit is passed.
