@@ -41,4 +41,8 @@ pub enum DocumentError {
     /// The JSON text is not valid input (syntax, EOF, or a non-object root).
     #[error("Invalid JSON: {0}")]
     Json(#[source] serde_json::Error),
+    /// An extended JSON form (`$uuid`, `$date`, `$binary`, `$float`) is
+    /// malformed. The text names the rule that failed.
+    #[error("Invalid extended JSON: {0}")]
+    Extended(&'static str),
 }

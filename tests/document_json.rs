@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use anyhow::{Context, bail, ensure};
 use proptest::prelude::*;
 use serde_json::error::Category;
-use storage_engine_rs::document::json;
+use storage_engine_rs::document::json::{self, JsonMode};
 use storage_engine_rs::document::{
     DocumentBuilder, DocumentError, DocumentRef, MAX_DEPTH, MAX_DOCUMENT_SIZE, Uuid, Value,
 };
@@ -395,6 +395,144 @@ fn extended_forms_are_plain_objects_on_input() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn build_ext(input: &str) -> Result<Vec<u8>, DocumentError> {
+    let mut out = Vec::new();
+    let mut b = DocumentBuilder::new(&mut out);
+    json::parse_into_mode(input, &mut b, JsonMode::Extended)?;
+    b.finish()?;
+    Ok(out)
+}
+
+/// Parses `{"k": <value_json>}` in Extended mode and checks the value of `k`.
+fn ext_value<T>(
+    value_json: &str,
+    check: impl FnOnce(Value<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let bytes = build_ext(&format!(r#"{{"k":{value_json}}}"#))?;
+    let doc = DocumentRef::parse(&bytes)?;
+    check(doc.root().get("k").context("missing k")?)
+}
+
+fn ext_err(input: &str) -> anyhow::Result<()> {
+    match build_ext(input) {
+        Err(DocumentError::Extended(_)) => Ok(()),
+        other => bail!("{input:?}: expected an Extended error, got {other:?}"),
+    }
+}
+
+#[test]
+fn extended_forms_parse() -> anyhow::Result<()> {
+    let u = "01020304-0506-0708-090a-0b0c0d0e0f10";
+    ext_value(&format!(r#"{{"$uuid":"{u}"}}"#), |v| {
+        ensure!(matches!(v, Value::Uuid(x) if x.to_string() == u));
+        Ok(())
+    })?;
+    ext_value(r#"{"$uuid":"01020304-0506-0708-090A-0B0C0D0E0F10"}"#, |v| {
+        ensure!(matches!(v, Value::Uuid(_)));
+        Ok(())
+    })?;
+    for (text, want) in [("0", 0), ("-5", -5), ("9223372036854775807", i64::MAX)] {
+        ext_value(&format!(r#"{{"$date":{text}}}"#), |v| {
+            ensure!(matches!(v, Value::Datetime(ms) if ms == want));
+            Ok(())
+        })?;
+    }
+    ext_value(r#"{"$date":-9223372036854775808}"#, |v| {
+        ensure!(matches!(v, Value::Datetime(i64::MIN)));
+        Ok(())
+    })?;
+    for (text, want) in [
+        ("", &[][..]),
+        ("00ff", &[0, 255][..]),
+        ("aBcD", &[0xab, 0xcd][..]),
+    ] {
+        ext_value(&format!(r#"{{"$binary":"{text}"}}"#), |v| {
+            ensure!(matches!(v, Value::Binary(b) if b == want));
+            Ok(())
+        })?;
+    }
+    ext_value(r#"{"$float":"NaN"}"#, |v| {
+        ensure!(matches!(v, Value::Float64(f) if f.is_nan()));
+        Ok(())
+    })?;
+    ext_value(r#"{"$float":"Infinity"}"#, |v| {
+        ensure!(matches!(v, Value::Float64(f) if f == f64::INFINITY));
+        Ok(())
+    })?;
+    ext_value(r#"{"$float":"-Infinity"}"#, |v| {
+        ensure!(matches!(v, Value::Float64(f) if f == f64::NEG_INFINITY));
+        Ok(())
+    })?;
+    // Inside arrays and nested objects, with whitespace and escaped markers.
+    let bytes =
+        build_ext(r#"{"a":[ { "$date" : 7 } , {"\u0024date":8}],"b":{"c":{"$binary":"01"}}}"#)?;
+    let doc = DocumentRef::parse(&bytes)?;
+    ensure!(doc.to_string() == r#"{"a":[{"$date":7},{"$date":8}],"b":{"c":{"$binary":"01"}}}"#);
+    Ok(())
+}
+
+#[test]
+fn extended_errors() -> anyhow::Result<()> {
+    for input in [
+        r#"{"k":{"$uuid":5}}"#,
+        r#"{"k":{"$uuid":"nope"}}"#,
+        r#"{"k":{"$uuid":"0102030405060708090a0b0c0d0e0f10"}}"#,
+        r#"{"k":{"$uuid":"01020304-0506-0708-090a-0b0c0d0e0f1g"}}"#,
+        r#"{"k":{"$uuid":"01020304-0506-0708-090a-0b0c0d0e0f10","a":1}}"#,
+        r#"{"k":{"$uuid":"01020304-0506-0708-090a-0b0c0d0e0f10","$date":1}}"#,
+        r#"{"k":{"$date":1.5}}"#,
+        r#"{"k":{"$date":1e3}}"#,
+        r#"{"k":{"$date":"1"}}"#,
+        r#"{"k":{"$date":9223372036854775808}}"#,
+        r#"{"k":{"$date":null}}"#,
+        r#"{"k":{"$date":1,"a":2}}"#,
+        r#"{"k":{"$binary":"abc"}}"#,
+        r#"{"k":{"$binary":"zz"}}"#,
+        r#"{"k":{"$binary":12}}"#,
+        r#"{"k":{"$float":"x"}}"#,
+        r#"{"k":{"$float":"nan"}}"#,
+        r#"{"k":{"$float":1.0}}"#,
+        r#"{"k":{"$float":[]}}"#,
+        r#"{"k":{"$float":{}}}"#,
+        r#"{"k":{"$float":true}}"#,
+        r#"{"k":[{"$uuid":5}]}"#,
+    ] {
+        ext_err(input)?;
+    }
+    // Unterminated extended objects are still plain JSON errors.
+    ensure!(matches!(
+        build_ext(r#"{"k":{"$date":1"#),
+        Err(DocumentError::Json(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn other_dollar_keys_stay_objects() -> anyhow::Result<()> {
+    let bytes =
+        build_ext(r#"{"a":{"$foo":1},"b":{"x":1,"$uuid":"s"},"c":{},"d":{"$date":{"$date":3}}}"#);
+    // `$date` with an object value is malformed, so only check the valid ones.
+    ensure!(matches!(bytes, Err(DocumentError::Extended(_))));
+    let bytes = build_ext(r#"{"a":{"$foo":1},"b":{"x":1,"$uuid":"s"},"c":{}}"#)?;
+    let doc = DocumentRef::parse(&bytes)?;
+    ensure!(doc.to_string() == r#"{"a":{"$foo":1},"b":{"$uuid":"s","x":1},"c":{}}"#);
+    Ok(())
+}
+
+#[test]
+fn root_object_is_never_an_extended_form() -> anyhow::Result<()> {
+    let bytes = build_ext(r#"{"$date":1}"#)?;
+    ensure!(DocumentRef::parse(&bytes)?.to_string() == r#"{"$date":1}"#);
+    Ok(())
+}
+
+#[test]
+fn plain_mode_leaves_extended_forms_as_objects() -> anyhow::Result<()> {
+    let bytes = build(r#"{"k":{"$date":1},"j":{"$float":"x"}}"#)?;
+    ensure!(DocumentRef::parse(&bytes)?.to_string() == r#"{"j":{"$float":"x"},"k":{"$date":1}}"#);
+    Ok(())
+}
+
 #[test]
 fn too_large() -> anyhow::Result<()> {
     let big = "x".repeat(MAX_DOCUMENT_SIZE);
@@ -654,7 +792,68 @@ fn parse_is_consistent(input: &str) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// The NaN sign and payload are not written, so a NaN comes back canonical.
+fn canonical_nan(m: &Model) -> Model {
+    match m {
+        Model::Float64(bits) if f64::from_bits(*bits).is_nan() => {
+            Model::Float64(f64::NAN.to_bits())
+        }
+        Model::Array(items) => Model::Array(items.iter().map(canonical_nan).collect()),
+        Model::Object(members) => Model::Object(
+            members
+                .iter()
+                .map(|(k, v)| (k.clone(), canonical_nan(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 proptest! {
+    #[test]
+    fn extended_mode_round_trips_display(members in members_strategy()) {
+        let mut out = Vec::new();
+        let mut b = DocumentBuilder::new(&mut out);
+        feed_members(&mut b, &members).map_err(fail)?;
+        b.finish().map_err(fail)?;
+        let text = DocumentRef::parse(&out).map_err(fail)?.to_string();
+
+        let out2 = build_ext(&text).map_err(fail)?;
+        let doc2 = DocumentRef::parse(&out2).map_err(fail)?;
+        let want = canonical_nan(&Model::Object(members));
+        same(&want, Value::Object(doc2.root())).map_err(fail)?;
+        prop_assert!(doc2.to_string() == text);
+    }
+
+    #[test]
+    fn extended_arbitrary_text_never_panics(s in any::<String>()) {
+        let _ = build_ext(&s);
+    }
+
+    #[test]
+    fn extended_json_heavy_text_never_panics(
+        s in r#"[{}\[\]:,"\\ \t\n$uidatebnryfloxN0-9.eE+-]{0,80}"#
+    ) {
+        let _ = build_ext(&s);
+    }
+
+    #[test]
+    fn extended_mutated_forms_never_panic(
+        at in any::<usize>(),
+        op in any::<u8>(),
+        with in any::<char>(),
+        pick in 0usize..4,
+    ) {
+        let forms = [
+            r#"{"a":{"$uuid":"01020304-0506-0708-090a-0b0c0d0e0f10"}}"#,
+            r#"{"a":{"$date":-12}}"#,
+            r#"{"a":[{"$binary":"00ff"}]}"#,
+            r#"{"a":{"$float":"-Infinity"}}"#,
+        ];
+        let text = forms.get(pick).copied().unwrap_or("{}");
+        let _ = build_ext(&mutate(text, at, op, with));
+    }
+
     #[test]
     fn model_to_json_and_back(members in members_strategy()) {
         let mut out = Vec::new();

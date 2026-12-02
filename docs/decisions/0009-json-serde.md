@@ -129,6 +129,14 @@ writer.
   inserted again. The catalog schema parse (`src/catalog/descriptor.rs`) stays
   `Plain`.
 
+Owned data: the extended path allocates no `String`. Marker keys are matched
+on the borrowed `&str`, so an escaped key such as `"\u0024date"` matches after
+unescaping, and a non-marker first key goes straight to the builder from the
+seed. The only owned buffer is a `Vec<u8>` scratch for decoded `$binary` bytes,
+because `DocumentBuilder::binary` takes a contiguous slice. It is allocated on
+the first `$binary` read and reused within the same parse. An empty nested `{}`
+stays an ordinary object.
+
 Consequence: in `Extended` mode, a user object such as `{"$date": 5}` cannot
 be stored as an ordinary object. This is accepted, because `$` keys are
 reserved for operators (ADR 0012).

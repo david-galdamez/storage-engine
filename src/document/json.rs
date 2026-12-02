@@ -5,8 +5,9 @@
 //! tree is built. Output is a hand-written compact writer over
 //! [`fmt::Write`]. Types JSON lacks are written as one-key objects:
 //! `{"$uuid":"..."}`, `{"$binary":"<hex>"}`, `{"$date":<ms>}` and, only for
-//! NaN and the infinities, `{"$float":"NaN"|"Infinity"|"-Infinity"}`. These
-//! extended forms are output only: on input they are plain objects.
+//! NaN and the infinities, `{"$float":"NaN"|"Infinity"|"-Infinity"}`. On input
+//! these forms are plain objects in [`JsonMode::Plain`] and typed values in
+//! [`JsonMode::Extended`] (ADR 0009, amendment 1).
 //!
 //! Known losses: the NaN sign and payload are not written; integers outside
 //! `i64` parse as a lossy `f64`; `-0` parses as the float `-0.0`.
@@ -14,10 +15,22 @@
 use std::fmt;
 
 use serde::Deserializer as _;
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::order::u64_to_f64;
-use super::{DocumentBuilder, DocumentError, DocumentRef, ObjectRef, Value};
+use super::{DocumentBuilder, DocumentError, DocumentRef, ObjectRef, Uuid, Value};
+
+/// How JSON objects with a `$uuid`, `$date`, `$binary` or `$float` first key
+/// are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonMode {
+    /// Every object is an ordinary object (the default input).
+    Plain,
+    /// A nested object whose first key is one of the four markers must have
+    /// exactly that key and becomes the typed value `Display` writes for it.
+    /// The root object is never an extended form.
+    Extended,
+}
 
 /// Streams the members of one top-level JSON object into `b`'s open object:
 /// the root, or a nested object opened with `begin_object`.
@@ -31,8 +44,26 @@ use super::{DocumentBuilder, DocumentError, DocumentRef, ObjectRef, Value};
 /// builder error (`TooLarge`, `DuplicateKey` from nested objects, ...)
 /// unchanged.
 pub fn parse_into(input: &str, b: &mut DocumentBuilder<'_>) -> Result<(), DocumentError> {
+    parse_into_mode(input, b, JsonMode::Plain)
+}
+
+/// Like [`parse_into`], with the extended forms enabled by `mode`.
+///
+/// # Errors
+/// As [`parse_into`]; in `Extended` mode also `Extended` for a malformed
+/// `$uuid`, `$date`, `$binary` or `$float` object.
+pub fn parse_into_mode(
+    input: &str,
+    b: &mut DocumentBuilder<'_>,
+    mode: JsonMode,
+) -> Result<(), DocumentError> {
     let mut de = serde_json::Deserializer::from_str(input);
-    let mut sink = Sink { b, err: None };
+    let mut sink = Sink {
+        b,
+        err: None,
+        mode,
+        scratch: Vec::new(),
+    };
     let res = de
         .deserialize_map(RootVisitor(&mut sink))
         .and_then(|()| de.end());
@@ -57,6 +88,9 @@ pub fn parse(input: &str, out: &mut Vec<u8>) -> Result<usize, DocumentError> {
 struct Sink<'b, 'a> {
     b: &'b mut DocumentBuilder<'a>,
     err: Option<DocumentError>,
+    mode: JsonMode,
+    /// Decoded `$binary` bytes, reused between values.
+    scratch: Vec<u8>,
 }
 
 impl Sink<'_, '_> {
@@ -66,6 +100,12 @@ impl Sink<'_, '_> {
             self.err = Some(e);
             E::custom("document builder error")
         })
+    }
+
+    /// Stashes an `Extended` error and aborts the deserializer.
+    fn extended<T, E: de::Error>(&mut self, why: &'static str) -> Result<T, E> {
+        self.err = Some(DocumentError::Extended(why));
+        Err(E::custom("malformed extended JSON"))
     }
 }
 
@@ -177,13 +217,201 @@ impl<'de> Visitor<'de> for ValueSeed<'_, '_, '_> {
         self.0.feed(r)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
-        let r = self.0.b.begin_object();
-        self.0.feed(r)?;
-        members(&mut *self.0, map)?;
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        if self.0.mode == JsonMode::Plain {
+            let r = self.0.b.begin_object();
+            self.0.feed(r)?;
+            members(&mut *self.0, map)?;
+            let r = self.0.b.end();
+            return self.0.feed(r);
+        }
+        // Extended: the first key decides. A non-marker key is written by the
+        // seed itself (after `begin_object`), so nothing is buffered.
+        match map.next_key_seed(FirstKeySeed(&mut *self.0))? {
+            None => {
+                let r = self.0.b.begin_object();
+                self.0.feed(r)?;
+            }
+            Some(FirstKey::Opened) => {
+                map.next_value_seed(ValueSeed(&mut *self.0))?;
+                members(&mut *self.0, map)?;
+            }
+            Some(FirstKey::Marker(marker)) => {
+                map.next_value_seed(ExtendedSeed(&mut *self.0, marker))?;
+                if map.next_key::<IgnoredAny>()?.is_some() {
+                    return self.0.extended("extended form must have exactly one key");
+                }
+                return Ok(());
+            }
+        }
         let r = self.0.b.end();
         self.0.feed(r)
     }
+}
+
+#[derive(Clone, Copy)]
+enum Marker {
+    Uuid,
+    Date,
+    Binary,
+    Float,
+}
+
+enum FirstKey {
+    /// A marker key; the object is an extended form.
+    Marker(Marker),
+    /// Any other key: `begin_object` and `key` were already done.
+    Opened,
+}
+
+/// Reads the first key of a nested object in `Extended` mode.
+struct FirstKeySeed<'s, 'b, 'a>(&'s mut Sink<'b, 'a>);
+
+impl<'de> DeserializeSeed<'de> for FirstKeySeed<'_, '_, '_> {
+    type Value = FirstKey;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<FirstKey, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for FirstKeySeed<'_, '_, '_> {
+    type Value = FirstKey;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string key")
+    }
+
+    // Borrowed and transient (escaped) keys both arrive here as `&str`.
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<FirstKey, E> {
+        let marker = match s {
+            "$uuid" => Marker::Uuid,
+            "$date" => Marker::Date,
+            "$binary" => Marker::Binary,
+            "$float" => Marker::Float,
+            _ => {
+                let r = self.0.b.begin_object().and_then(|()| self.0.b.key(s));
+                self.0.feed(r)?;
+                return Ok(FirstKey::Opened);
+            }
+        };
+        Ok(FirstKey::Marker(marker))
+    }
+}
+
+/// Checks and writes the value of an extended form.
+struct ExtendedSeed<'s, 'b, 'a>(&'s mut Sink<'b, 'a>, Marker);
+
+impl ExtendedSeed<'_, '_, '_> {
+    fn bad<E: de::Error>(self) -> Result<(), E> {
+        self.0.extended(match self.1 {
+            Marker::Uuid => "$uuid must be an 8-4-4-4-12 hex string",
+            Marker::Date => "$date must be an integer number of milliseconds",
+            Marker::Binary => "$binary must be a hex string of even length",
+            Marker::Float => "$float must be \"NaN\", \"Infinity\" or \"-Infinity\"",
+        })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ExtendedSeed<'_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ExtendedSeed<'_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an extended JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        self.bad()
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        self.bad()
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        self.bad()
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<(), E> {
+        if matches!(self.1, Marker::Date) {
+            let r = self.0.b.datetime(v);
+            self.0.feed(r)
+        } else {
+            self.bad()
+        }
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<(), E> {
+        match (self.1, i64::try_from(v)) {
+            (Marker::Date, Ok(n)) => {
+                let r = self.0.b.datetime(n);
+                self.0.feed(r)
+            }
+            _ => self.bad(),
+        }
+    }
+
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<(), E> {
+        let r = match self.1 {
+            Marker::Uuid => match s.parse::<Uuid>() {
+                Ok(u) => self.0.b.uuid(u),
+                Err(_) => return self.bad(),
+            },
+            Marker::Binary => {
+                if !hex_into(s, &mut self.0.scratch) {
+                    return self.bad();
+                }
+                self.0.b.binary(&self.0.scratch)
+            }
+            Marker::Float => match s {
+                "NaN" => self.0.b.float64(f64::NAN),
+                "Infinity" => self.0.b.float64(f64::INFINITY),
+                "-Infinity" => self.0.b.float64(f64::NEG_INFINITY),
+                _ => return self.bad(),
+            },
+            Marker::Date => return self.bad(),
+        };
+        self.0.feed(r)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<(), A::Error> {
+        self.bad()
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<(), A::Error> {
+        self.bad()
+    }
+}
+
+/// Decodes a hex string (either case) into `out`; `false` if it has an odd
+/// length or a non-hex character.
+fn hex_into(s: &str, out: &mut Vec<u8>) -> bool {
+    fn nibble(c: u8) -> Option<u8> {
+        char::from(c)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    }
+    out.clear();
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for &[h, l] in pairs {
+        let (Some(h), Some(l)) = (nibble(h), nibble(l)) else {
+            return false;
+        };
+        out.push((h << 4) | l);
+    }
+    true
 }
 
 // ---- output ----
