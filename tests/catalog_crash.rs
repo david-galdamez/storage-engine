@@ -59,7 +59,7 @@ const STATES: [Expect; 5] = [
     },
 ];
 
-fn doc_id() -> Uuid {
+const fn doc_id() -> Uuid {
     Uuid::from_bytes([7; 16])
 }
 
