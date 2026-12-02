@@ -19,7 +19,7 @@ fn new_db(path: &std::path::Path) -> anyhow::Result<Database> {
     Ok(Database::from_pager(new_pager(path)?)?)
 }
 
-fn id(n: u8) -> Uuid {
+const fn id(n: u8) -> Uuid {
     Uuid::from_bytes([n; 16])
 }
 

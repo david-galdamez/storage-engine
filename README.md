@@ -8,12 +8,13 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 6 are done: an on-disk pager with a buffer pool, a
-> persistent B+Tree behind a `StorageEngine` trait, a write-ahead log that
-> makes every B+Tree operation atomic and durable across crashes, a binary
-> document format with a UUID v7 `_id` and JSON input and output, and a catalog
-> of models with per-model validation schemas, tested through a REPL. Nothing here is
-> production-ready. The project has no final name yet.
+> **Status:** Phases 0 to 6 are done, and Phase 7a (the read path) is done: an
+> on-disk pager with a buffer pool, a persistent B+Tree behind a
+> `StorageEngine` trait, a write-ahead log that makes every B+Tree operation
+> atomic and durable across crashes, a binary document format with a UUID v7
+> `_id` and JSON input and output, a catalog of models with per-model validation
+> schemas, and JSON filters and projections, tested through a REPL. Nothing here
+> is production-ready. The project has no final name yet.
 
 ---
 
@@ -57,7 +58,9 @@ Server
 | `datetime` | `i64` ms since the Unix epoch        | `{"$date":ms}`                       |
 
 JSON input numbers become `int64` when they fit, else `float64`. The extended
-forms (`$uuid`, `$binary`, `$date`, `$float`) are output only.
+forms (`$uuid`, `$binary`, `$date`, `$float`) are written on output. Queries and
+the REPL `insert` and `replace` also read them, so `scan` and `query` output can
+be inserted again. Catalog schemas are read as plain JSON.
 
 ### Queries
 
@@ -68,7 +71,28 @@ to write:
 { "age": { "$gt": 18 }, "status": "active" }
 ```
 
-Aggregations (`$match`, `$group`, `$sort`, `$project`, ...) are in scope.
+- **Operators:** `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`,
+  `$exists`, `$type` (the ten type names), `$not`, `$and`, `$or`, `$nor`.
+  A plain value is equality, and clauses are ANDed.
+- **Paths:** dotted paths such as `"address.city"` or `"items.0.sku"`.
+- **Arrays:** a path reaches the elements of an array one level down, so
+  `{"tags": "x"}` matches `["x", "y"]`. Nested arrays are not entered.
+- **Projections** choose the fields to return. Use inclusion (`{"name": 1}`)
+  or exclusion (`{"secret": 0}`), not both. `_id` is returned unless it is
+  excluded with `"_id": 0`.
+- **Extended JSON** (`$uuid`, `$date`, `$binary`, `$float`) is accepted in
+  filters and projections, so a value copied from `scan` output works as is.
+
+```json
+{ "_id": { "$uuid": "0190c0de-0000-7000-8000-000000000000" } }
+{ "created": { "$gte": { "$date": 1700000000000 } } }
+{ "$or": [ { "status": "new" }, { "tags": { "$in": ["urgent", "vip"] } } ] }
+{ "address.city": { "$ne": null } }
+```
+
+Aggregations (`$match`, `$group`, `$sort`, `$project`, ...) are planned for
+Phase 10. Sorting by any field other than `_id`, `$regex`, `$elemMatch` and
+partial updates are not supported yet.
 
 ### Validation
 
@@ -138,7 +162,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 4     | Buffer pool / page cache                                                  | Done        |
 | 5     | Binary document format with in-place field access, UUID `_id`             | Done        |
 | 6     | Databases, models (collections), catalog and per-model validation         | Done        |
-| 7     | Query engine: JSON filters and projections                                | Planned     |
+| 7     | [Query engine: JSON filters and projections](docs/roadmap/phase-7-query.md) | 7a done (read path), 7b planned |
 | 8     | Secondary indexes: single-field, compound, unique                         | Planned     |
 | 9     | ACID transactions (concurrency control: MVCC vs. locking, to be decided)  | Planned     |
 | 10    | Aggregation pipeline                                                      | Planned     |
@@ -168,6 +192,9 @@ $ replace <model> <id> <json>
 $ find <model> <id>
 $ delete <model> <id>
 $ scan <model>
+$ query <model> [<filter>] [<projection>] [skip N] [limit N] [reverse]
+$ count <model> [<filter>]
+$ explain <model> <filter>
 $ verify
 $ checkpoint
 $ stats
@@ -180,11 +207,28 @@ $ exit
 
 `insert <model> <json>` stores a JSON object as a new document under a generated
 UUID v7 `_id` and prints that `_id`. `replace <model> <id> <json>` replaces the
-document with that `_id` and prints `OK`. The `_id` is an argument because JSON
-input has no `$uuid` form. `find <model> <id>` prints the document as JSON, or
-`(nil)`. `delete <model> <id>` prints `(deleted)` or `(not found)`. `scan <model>`
+document with that `_id` and prints `OK`. `find <model> <id>` prints the
+document as JSON, or `(nil)`. `delete <model> <id>` prints `(deleted)` or
+`(not found)`. `scan <model>`
 prints every document in `_id` order as `<uuid> : <json>`, with `_id` in its
 `{"$uuid"}` form inside the JSON.
+
+`query <model> [<filter>] [<projection>] [skip N] [limit N] [reverse]` prints
+each matching document as `<uuid> : <json>`, in `_id` order (`reverse` gives
+descending order). `count <model> [<filter>]` prints the number of matches, and
+`count` with no filter counts every document. `explain <model> <filter>` prints
+the plan: `IdLookup <uuid>`, `IdRange lower ... , upper ...`, or
+`CollectionScan`. `insert` and `replace` accept extended JSON (`$uuid`,
+`$date`, `$binary`, `$float`) as well as plain JSON.
+
+```
+$ query users {"age":{"$gt":18}} {"name":1} limit 10
+<uuid> : {"_id":{"$uuid":"<uuid>"},"name":"Ada"}
+$ count users {"status":"active"}
+2
+$ explain users {"_id":{"$uuid":"<uuid>"}}
+IdLookup <uuid>
+```
 
 When the JSON starts with `{`, the rest of the line is taken as raw JSON, so
 `insert users {"a": 1}` needs no quoting; `insert users '{...}'` also works.

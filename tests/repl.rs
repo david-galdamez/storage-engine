@@ -129,3 +129,18 @@ fn invalid_utf8_line_is_an_error_not_fatal() -> anyhow::Result<()> {
     anyhow::ensure!(out.contains("$ m\n"), "repl did not go on: {out:?}");
     Ok(())
 }
+
+#[test]
+fn query_finds_persisted_documents_after_restart() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    run_repl(
+        &db,
+        "create-model m\ninsert m { \"a\" : 1 }\ninsert m { \"a\" : 2 }\nexit\n",
+    )?;
+    let out = run_repl(&db, "query m { \"a\" : { \"$gt\" : 1 } }\ncount m\n")?;
+    anyhow::ensure!(out.contains("\"a\":2"), "unexpected output: {out:?}");
+    anyhow::ensure!(!out.contains("\"a\":1"), "filter ignored: {out:?}");
+    anyhow::ensure!(out.contains("2\n"), "missing count: {out:?}");
+    Ok(())
+}

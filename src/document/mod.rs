@@ -6,6 +6,7 @@
 pub mod builder;
 pub mod error;
 pub mod json;
+pub mod order;
 pub mod reader;
 pub mod uuid;
 
@@ -22,3 +23,8 @@ pub const MAX_DEPTH: usize = 100;
 
 /// The only format version `parse` accepts.
 pub const FORMAT_VERSION: u8 = 1;
+
+/// The ten type names of ADR 0008, as used by schemas and [`Value::type_name`].
+pub const TYPE_NAMES: [&str; 10] = [
+    "null", "bool", "int64", "float64", "string", "binary", "array", "object", "uuid", "datetime",
+];

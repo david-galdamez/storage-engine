@@ -1,0 +1,47 @@
+//! Query layer: filters, projections and field paths over borrowed documents.
+//!
+//! See ADR 0012 (`docs/decisions/0012-query-language.md`). This layer sits
+//! above `catalog` and does not change the pager, the WAL, the node format,
+//! the document format or the `StorageEngine` trait.
+
+pub mod error;
+pub mod exec;
+pub mod filter;
+pub mod path;
+pub mod plan;
+pub mod projection;
+
+pub use error::QueryError;
+
+use crate::document::DocumentBuilder;
+use crate::document::json::{JsonMode, parse_into_mode};
+
+/// Longest field path in segments (`document::MAX_DEPTH`): a deeper path can
+/// never match.
+pub const MAX_PATH_SEGMENTS: usize = crate::document::MAX_DEPTH;
+
+/// Most operators plus logical branches in one filter.
+pub const MAX_FILTER_CLAUSES: usize = 512;
+
+/// Most elements in a `$in` or `$nin` list.
+pub const MAX_IN_LEN: usize = 10_000;
+
+/// Most paths in one projection.
+pub const MAX_PROJECTION_PATHS: usize = 256;
+
+/// Most paths in one update (the conflict check is O(n^2)).
+pub const MAX_UPDATE_PATHS: usize = 256;
+
+/// Parses a filter, projection or update from JSON text (extended input mode)
+/// into the caller's buffer. `out` is cleared first.
+///
+/// # Errors
+/// `Document` for malformed JSON, bad extended forms, duplicate keys or a
+/// document that is too large or too deep.
+pub fn parse_json(text: &str, out: &mut Vec<u8>) -> Result<(), QueryError> {
+    out.clear();
+    let mut b = DocumentBuilder::new(out);
+    parse_into_mode(text, &mut b, JsonMode::Extended)?;
+    b.finish()?;
+    Ok(())
+}

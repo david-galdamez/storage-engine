@@ -14,12 +14,7 @@
 //! nesting is at most `MAX_DEPTH` (100). The recursion is bounded by that.
 
 use crate::catalog::error::CatalogError;
-use crate::document::{ObjectRef, Value};
-
-/// The ten type names of ADR 0008.
-const TYPE_NAMES: [&str; 10] = [
-    "null", "bool", "int64", "float64", "string", "binary", "array", "object", "uuid", "datetime",
-];
+use crate::document::{ObjectRef, TYPE_NAMES, Value};
 
 /// One step of a path.
 #[derive(Debug, Clone, Copy)]
@@ -70,22 +65,6 @@ fn rejected(trail: Option<&Trail<'_, '_>>, rule: &'static str) -> CatalogError {
     CatalogError::Validation {
         path: path_of(trail),
         rule,
-    }
-}
-
-/// The type name of a value.
-const fn type_name(value: &Value<'_>) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Int64(_) => "int64",
-        Value::Float64(_) => "float64",
-        Value::String(_) => "string",
-        Value::Binary(_) => "binary",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-        Value::Uuid(_) => "uuid",
-        Value::Datetime(_) => "datetime",
     }
 }
 
@@ -263,10 +242,10 @@ fn validate_value(
 ) -> Result<(), CatalogError> {
     if let Some(types) = schema.get("type") {
         let ok = match types {
-            Value::String(name) => name == type_name(&value),
+            Value::String(name) => name == value.type_name(),
             Value::Array(names) => names
                 .iter()
-                .any(|n| matches!(n, Value::String(name) if name == type_name(&value))),
+                .any(|n| matches!(n, Value::String(name) if name == value.type_name())),
             _ => true,
         };
         if !ok {
