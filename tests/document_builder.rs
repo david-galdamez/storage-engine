@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use anyhow::ensure;
 use proptest::prelude::*;
 use storage_engine_rs::document::{
-    DocumentBuilder, DocumentError, DocumentRef, MAX_DEPTH, MAX_DOCUMENT_SIZE,
+    DocumentBuilder, DocumentError, DocumentRef, MAX_DEPTH, MAX_DOCUMENT_SIZE, Value,
 };
 
 #[path = "support/doc_model.rs"]
@@ -253,6 +253,71 @@ fn size_limit() -> anyhow::Result<()> {
     let mut b = DocumentBuilder::new(&mut out);
     b.key("b")?;
     ensure!(matches!(b.binary(&blob), Err(DocumentError::TooLarge)));
+    Ok(())
+}
+
+// ---- value copy ----
+
+proptest! {
+    #[test]
+    fn value_copy_round_trip(members in prop::collection::btree_map(".{0,6}", model(), 0..6)
+        .prop_map(|m| m.into_iter().collect::<Vec<_>>()))
+    {
+        let mut out = Vec::new();
+        let mut b = DocumentBuilder::new(&mut out);
+        feed_members(&mut b, &members).map_err(fail)?;
+        b.finish().map_err(fail)?;
+        let doc = DocumentRef::parse(&out).map_err(fail)?;
+
+        let mut copy = Vec::new();
+        let mut b = DocumentBuilder::new(&mut copy);
+        for (k, v) in &doc.root() {
+            b.key(k).map_err(fail)?;
+            b.value(v).map_err(fail)?;
+        }
+        b.finish().map_err(fail)?;
+        // Not byte-equal: the value area follows insertion order, the copy is sorted.
+        let copied = DocumentRef::parse(&copy).map_err(fail)?;
+        same_members(&members, &copied.root()).map_err(fail)?;
+    }
+}
+
+#[test]
+fn value_copy_too_deep() -> anyhow::Result<()> {
+    // The nested root is 99 levels; under a depth of 2 it reaches 101.
+    let deep = nest(MAX_DEPTH.saturating_sub(2), false)?;
+    let doc = DocumentRef::parse(&deep)?;
+    let mut out = Vec::new();
+    let mut b = DocumentBuilder::new(&mut out);
+    b.key("a")?;
+    b.begin_object()?;
+    b.key("b")?;
+    ensure!(matches!(
+        b.value(Value::Object(doc.root())),
+        Err(DocumentError::TooDeep)
+    ));
+    Ok(())
+}
+
+#[test]
+fn value_copy_too_large() -> anyhow::Result<()> {
+    let blob = vec![0u8; MAX_DOCUMENT_SIZE / 2];
+    let mut src = Vec::new();
+    let mut b = DocumentBuilder::new(&mut src);
+    b.key("b")?;
+    b.binary(&blob)?;
+    b.finish()?;
+    let doc = DocumentRef::parse(&src)?;
+
+    let mut out = Vec::new();
+    let mut b = DocumentBuilder::new(&mut out);
+    b.key("a")?;
+    b.binary(&blob)?;
+    b.key("c")?;
+    ensure!(matches!(
+        b.value(Value::Object(doc.root())),
+        Err(DocumentError::TooLarge)
+    ));
     Ok(())
 }
 

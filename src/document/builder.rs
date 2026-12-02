@@ -14,7 +14,7 @@ use super::reader::{
     ENTRY, HEADER, TAG_ARRAY, TAG_BINARY, TAG_BOOL, TAG_DATETIME, TAG_FLOAT64, TAG_INT64, TAG_NULL,
     TAG_OBJECT, TAG_STRING, TAG_UUID,
 };
-use super::{DocumentError, FORMAT_VERSION, MAX_DEPTH, MAX_DOCUMENT_SIZE, Uuid};
+use super::{DocumentError, FORMAT_VERSION, MAX_DEPTH, MAX_DOCUMENT_SIZE, Uuid, Value};
 
 /// An open container.
 struct Frame {
@@ -190,6 +190,41 @@ impl<'a> DocumentBuilder<'a> {
     /// Misuse, `TooDeep` or `TooLarge`.
     pub fn begin_array(&mut self) -> Result<(), DocumentError> {
         self.begin(TAG_ARRAY)
+    }
+
+    /// Copies a borrowed value (scalar, array or object) as the next value.
+    ///
+    /// Containers are rebuilt through `begin_*`/`key`/`end`, so every builder
+    /// rule and limit applies. Inside an object call `key` first.
+    ///
+    /// # Errors
+    /// Misuse, `TooDeep`, `TooLarge` or `DuplicateKey`.
+    pub fn value(&mut self, v: Value<'_>) -> Result<(), DocumentError> {
+        match v {
+            Value::Null => self.null(),
+            Value::Bool(x) => self.bool(x),
+            Value::Int64(x) => self.int64(x),
+            Value::Float64(x) => self.float64(x),
+            Value::String(x) => self.string(x),
+            Value::Binary(x) => self.binary(x),
+            Value::Uuid(x) => self.uuid(x),
+            Value::Datetime(x) => self.datetime(x),
+            Value::Array(arr) => {
+                self.begin_array()?;
+                for item in &arr {
+                    self.value(item)?;
+                }
+                self.end()
+            }
+            Value::Object(obj) => {
+                self.begin_object()?;
+                for (k, item) in &obj {
+                    self.key(k)?;
+                    self.value(item)?;
+                }
+                self.end()
+            }
+        }
     }
 
     /// Closes the innermost nested container (never the root: use `finish`).

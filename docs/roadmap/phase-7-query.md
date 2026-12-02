@@ -362,10 +362,10 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
 
 | # | Step | Goal | Reading | Status |
 |---|---|---|---|---|
-| 0 | ADRs and roadmap | ADR 0012 (proposed), ADR 0009 amendment 1 (proposed), this file, README row 7 | Ch. 1 DBMS Architecture | In progress |
-| 1 | Value order | `document/order.rs`, `Value::type_name`, `TYPE_NAMES` moved | Ch. 3 Primitive Types | Planned |
-| 2 | Extended JSON input | `JsonMode::Extended` in `document/json.rs` | Ch. 3 Binary Encoding | Planned |
-| 3 | Builder copy | `DocumentBuilder::value` | — | Planned |
+| 0 | ADRs and roadmap | ADR 0012 (proposed), ADR 0009 amendment 1 (proposed), this file, README row 7 | Ch. 1 DBMS Architecture | Done |
+| 1 | Value order | `document/order.rs`, `Value::type_name`, `TYPE_NAMES` moved | Ch. 3 Primitive Types | Done |
+| 2 | Extended JSON input | `JsonMode::Extended` in `document/json.rs` | Ch. 3 Binary Encoding | Done |
+| 3 | Builder copy | `DocumentBuilder::value` | — | Done |
 | 4 | Query skeleton and paths | `query/{mod,error,path}.rs`, `visit_path` with fan-out | — | Planned |
 | 5 | Filter check | `query/filter.rs`: `Filter::new` | Ch. 1 Query processor | Planned |
 | 6 | Filter evaluation | `Filter::matches` | — | Planned |
