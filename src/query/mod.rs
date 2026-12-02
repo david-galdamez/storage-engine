@@ -5,6 +5,7 @@
 //! the document format or the `StorageEngine` trait.
 
 pub mod error;
+pub mod filter;
 pub mod path;
 
 pub use error::QueryError;
