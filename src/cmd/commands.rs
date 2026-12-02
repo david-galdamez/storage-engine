@@ -39,6 +39,20 @@ pub enum Command {
     Delete { model: String, id: String },
     /// Print every document of a model in _id order
     Scan { model: String },
+    /// Print the documents that match a filter: `query <model> [<filter>]
+    /// [<projection>] [skip N] [limit N] [reverse]` (JSON objects, extended input)
+    Query {
+        model: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Print how many documents match a filter (all of them without one)
+    Count {
+        model: String,
+        filter: Option<String>,
+    },
+    /// Print the plan used to run a filter
+    Explain { model: String, filter: String },
     /// Check the catalog and every model tree, and the page accounting
     Verify,
     /// Write every logged operation to the database file and empty the WAL

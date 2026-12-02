@@ -5,7 +5,15 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 
 use storage_engine_rs::catalog::{CatalogError, Database};
-use storage_engine_rs::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, Value, json};
+use storage_engine_rs::document::json::{self, JsonMode};
+use storage_engine_rs::document::{DocumentBuilder, DocumentError, DocumentRef, Uuid, Value};
+use storage_engine_rs::query::{
+    self, QueryError,
+    exec::{self, FindOptions},
+    filter::Filter,
+    plan::plan,
+    projection::Projection,
+};
 use storage_engine_rs::storage::{
     btree::error::BTreeError,
     engine::{Direction, EngineCursor},
@@ -32,6 +40,8 @@ pub enum ReplError {
     Engine(#[from] BTreeError),
     #[error("Document error: {0}")]
     Document(#[from] DocumentError),
+    #[error("Query error: {0}")]
+    Query(#[from] QueryError),
     #[error("found {wal} without {db}: remove it to start a new database", wal = .wal.display(), db = .db.display())]
     StaleWal { db: PathBuf, wal: PathBuf },
 }
@@ -144,6 +154,111 @@ fn raw_args2<'l>(line: &'l str, command: &str) -> Option<(&'l str, &'l str, &'l 
     json.starts_with('{').then_some((first, second, json))
 }
 
+const NO_WORDS: &[&str] = &[];
+
+/// Splits up to two leading JSON objects off `text` (which starts with `{`),
+/// so they keep their spaces. Returns them and the remaining text.
+fn split_json(text: &str) -> ReplResult<([Option<&str>; 2], &str)> {
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<serde::de::IgnoredAny>();
+    let mut found = [None; 2];
+    let mut start = 0;
+    for slot in &mut found {
+        if !text
+            .get(start..)
+            .is_some_and(|t| t.trim_start().starts_with('{'))
+        {
+            break;
+        }
+        match stream.next() {
+            Some(Ok(_)) => {
+                let end = stream.byte_offset();
+                *slot = text.get(start..end).map(str::trim);
+                start = end;
+            }
+            Some(Err(e)) => return Err(ReplError::Input(format!("invalid JSON: {e}"))),
+            None => break,
+        }
+    }
+    Ok((found, text.get(start..).unwrap_or_default()))
+}
+
+/// Same split for words already cut by the shell-style syntax: leading words
+/// that start with `{` are the JSON values.
+fn leading_json<S: AsRef<str>>(args: &[S]) -> ([Option<&str>; 2], &[S]) {
+    let n = args
+        .iter()
+        .take(2)
+        .take_while(|a| a.as_ref().starts_with('{'))
+        .count();
+    let (json, words) = args.split_at(n);
+    let mut found = [None; 2];
+    for (slot, a) in found.iter_mut().zip(json) {
+        *slot = Some(a.as_ref());
+    }
+    (found, words)
+}
+
+/// Runs `query`, `count` or `explain` on already split arguments.
+fn run_query(
+    command: &str,
+    model: &str,
+    json: [Option<&str>; 2],
+    words: &[impl AsRef<str>],
+    db: &Database,
+    out: &mut impl Write,
+) -> ReplResult<()> {
+    let is_query = command == "query";
+    if (!is_query && (json[1].is_some() || !words.is_empty()))
+        || (command == "explain" && json[0].is_none())
+    {
+        return Err(ReplError::Input(format!("wrong arguments for {command}")));
+    }
+    let (mut filter_buf, mut proj_buf) = (Vec::new(), Vec::new());
+    query::parse_json(json[0].unwrap_or("{}"), &mut filter_buf)?;
+    let filter = Filter::new(DocumentRef::parse(&filter_buf)?.root())?;
+    match command {
+        "count" => writeln!(out, "{}", exec::count(db, model, &filter)?)?,
+        "explain" => writeln!(out, "{}", plan(&filter))?,
+        _ => {
+            let projection = match json[1] {
+                Some(text) => {
+                    query::parse_json(text, &mut proj_buf)?;
+                    Some(Projection::new(DocumentRef::parse(&proj_buf)?.root())?)
+                }
+                None => None,
+            };
+            let mut options = FindOptions {
+                projection: projection.as_ref(),
+                ..FindOptions::default()
+            };
+            let mut it = words.iter().map(AsRef::as_ref);
+            while let Some(word) = it.next() {
+                let mut number = || {
+                    it.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or_else(|| ReplError::Input(format!("{word} needs a number")))
+                };
+                match word {
+                    "skip" => options.skip = number()?,
+                    "limit" => options.limit = Some(number()?),
+                    "reverse" => options.direction = Direction::Reverse,
+                    other => return Err(ReplError::Input(format!("unknown option '{other}'"))),
+                }
+            }
+            exec::find(db, model, &filter, options, |doc| {
+                let io = |e| QueryError::Document(DocumentError::from(e));
+                match doc.id() {
+                    Some(id) => writeln!(out, "{id} : {doc}"),
+                    None => writeln!(out, "{doc}"),
+                }
+                .map_err(io)?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<bool> {
     // Raw path: the JSON text is kept intact, unlike with shlex.
     if let Some((model, json)) = raw_args(line, "insert") {
@@ -158,6 +273,15 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
         db.create_model(name, Some(schema))?;
         writeln!(out, "OK")?;
         return Ok(false);
+    }
+    for command in ["query", "count", "explain"] {
+        if let Some((model, rest)) = raw_args(line, command) {
+            let (json, tail) = split_json(rest)?;
+            let words =
+                shlex::split(tail).ok_or(ReplError::Input(String::from("Invalid quoting")))?;
+            run_query(command, model, json, &words, db, out)?;
+            return Ok(false);
+        }
     }
     let args = shlex::split(line).ok_or(ReplError::Input(String::from("Invalid quoting")))?;
     let cli = commands::Cmd::try_parse_from(args)?;
@@ -200,14 +324,24 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
             writeln!(out, "{message}")?;
         }
         commands::Command::Scan { model } => scan(&model, db, out)?,
-        commands::Command::Verify => {
-            let stats = db.verify()?;
-            writeln!(
+        commands::Command::Query { model, args } => {
+            let (json, words) = leading_json(&args);
+            run_query("query", &model, json, words, db, out)?;
+        }
+        commands::Command::Count { model, filter } => {
+            run_query(
+                "count",
+                &model,
+                [filter.as_deref(), None],
+                NO_WORDS,
+                db,
                 out,
-                "OK height={} entries={} node_pages={} overflow_pages={}",
-                stats.height, stats.entries, stats.node_pages, stats.overflow_pages
             )?;
         }
+        commands::Command::Explain { model, filter } => {
+            run_query("explain", &model, [Some(&filter), None], NO_WORDS, db, out)?;
+        }
+        commands::Command::Verify => verify(db, out)?,
         commands::Command::Checkpoint => {
             let before = db.engine().pager().wal().end();
             db.engine_mut().pager_mut().checkpoint()?;
@@ -230,6 +364,17 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
     Ok(false)
 }
 
+/// Checks the catalog and every model tree and prints the totals.
+fn verify(db: &Database, out: &mut impl Write) -> ReplResult<()> {
+    let stats = db.verify()?;
+    writeln!(
+        out,
+        "OK height={} entries={} node_pages={} overflow_pages={}",
+        stats.height, stats.entries, stats.node_pages, stats.overflow_pages
+    )?;
+    Ok(())
+}
+
 /// Inserts `json` into `model` as a new document and prints its generated `_id`.
 fn insert(model: &str, json: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<()> {
     let id = Uuid::now_v7()?;
@@ -237,7 +382,7 @@ fn insert(model: &str, json: &str, db: &mut Database, out: &mut impl Write) -> R
     let mut b = DocumentBuilder::new(&mut buf);
     b.key("_id")?;
     b.uuid(id)?;
-    json::parse_into(json, &mut b)?;
+    json::parse_into_mode(json, &mut b, JsonMode::Extended)?;
     b.finish()?;
     db.insert(model, id, &buf)?;
     writeln!(out, "{id}")?;
@@ -260,7 +405,7 @@ fn replace(
     let mut b = DocumentBuilder::new(&mut buf);
     b.key("_id")?;
     b.uuid(id)?;
-    json::parse_into(json, &mut b)?;
+    json::parse_into_mode(json, &mut b, JsonMode::Extended)?;
     b.finish()?;
     db.replace(model, id, &buf)?;
     writeln!(out, "OK")?;
@@ -389,6 +534,131 @@ mod tests {
             &true,
         )?;
         run_line("insert users { \"name\" : \"ada\" }", &mut db)?;
+        Ok(())
+    }
+
+    /// Model `m` with documents a=1..=4 (ids grow, so scan order is insertion order).
+    fn seeded() -> ReplResult<(tempfile::TempDir, Database)> {
+        let (dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        for a in 1..=4 {
+            run_line(
+                &format!("insert m {{ \"a\" : {a}, \"b\" : \"x y\" }}"),
+                &mut db,
+            )?;
+        }
+        Ok((dir, db))
+    }
+
+    fn a_values(out: &str) -> Vec<&str> {
+        out.lines()
+            .filter_map(|l| l.split("\"a\":").nth(1)?.split(',').next())
+            .collect()
+    }
+
+    #[test]
+    fn query_filter_with_spaces_and_projection() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        let out = run_line("query m { \"a\" : { \"$gt\" : 2 } }", &mut db)?.1;
+        check_eq(&a_values(&out), &["3", "4"])?;
+        let out = run_line("query m { \"a\" : 2 } { \"b\" : 1, \"_id\" : 0 }", &mut db)?.1;
+        check_eq(&out, &"{\"b\":\"x y\"}\n")?;
+        // Quoted syntax still works.
+        let out = run_line("query m '{\"a\":4}' limit 5", &mut db)?.1;
+        check_eq(&a_values(&out), &["4"])?;
+        Ok(())
+    }
+
+    #[test]
+    fn query_skip_limit_reverse() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        check_eq(
+            &a_values(&run_line("query m", &mut db)?.1),
+            &["1", "2", "3", "4"],
+        )?;
+        check_eq(
+            &a_values(&run_line("query m skip 1 limit 2", &mut db)?.1),
+            &["2", "3"],
+        )?;
+        check_eq(
+            &a_values(&run_line("query m {} reverse limit 2", &mut db)?.1),
+            &["4", "3"],
+        )?;
+        let r = run_line("query m limit", &mut db);
+        check_eq(&is_err(&r, |e| matches!(e, ReplError::Input(_))), &true)?;
+        let r = run_line("query m bogus", &mut db);
+        check_eq(&is_err(&r, |e| matches!(e, ReplError::Input(_))), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn query_matches_scan_format() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        check_eq(
+            &run_line("query m", &mut db)?.1,
+            &run_line("scan m", &mut db)?.1,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn count_and_explain() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        check_eq(&run_line("count m", &mut db)?.1, &"4\n")?;
+        check_eq(
+            &run_line("count m { \"a\" : { \"$lte\" : 2 } }", &mut db)?.1,
+            &"2\n",
+        )?;
+        let id = "00000000-0000-7000-8000-000000000000";
+        let out = run_line(
+            &format!("explain m {{ \"_id\" : {{ \"$uuid\" : \"{id}\" }} }}"),
+            &mut db,
+        )?
+        .1;
+        check_eq(&out, &format!("IdLookup {id}\n"))?;
+        check_eq(
+            &run_line("explain m { \"a\" : 1 }", &mut db)?.1,
+            &"CollectionScan\n",
+        )?;
+        let r = run_line("explain m", &mut db);
+        check_eq(&is_err(&r, |_| true), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_filter_names_path_and_reason() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        let r = run_line("query m { \"a\" : { \"$nope\" : 1 } }", &mut db);
+        let msg = r.err().map_or_else(String::new, |e| e.to_string());
+        check_eq(&msg.starts_with("Query error: Invalid filter at 'a"), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn insert_date_is_stored_and_scan_output_can_be_inserted_again() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        let id = inserted_id(
+            "insert m { \"d\" : { \"$date\" : 1700000000000 } }",
+            &mut db,
+        )?;
+        let mut buf = Vec::new();
+        check_eq(&db.find("m", id.parse()?, &mut buf)?, &true)?;
+        let stored = DocumentRef::parse(&buf)?.root().get("d");
+        check_eq(
+            &matches!(stored, Some(Value::Datetime(1_700_000_000_000))),
+            &true,
+        )?;
+        let shown = run_line(&format!("find m {id}"), &mut db)?.1;
+        let body = shown
+            .trim()
+            .replacen(&format!("\"_id\":{{\"$uuid\":\"{id}\"}},"), "", 1);
+        let again = inserted_id(&format!("insert m {body}"), &mut db)?;
+        check_eq(
+            &run_line("count m { \"d\" : { \"$date\" : 1700000000000 } }", &mut db)?.1,
+            &"2\n",
+        )?;
+        check_eq(&again.len(), &36)?;
         Ok(())
     }
 
