@@ -7,6 +7,7 @@
 pub mod error;
 pub mod filter;
 pub mod path;
+pub mod projection;
 
 pub use error::QueryError;
 
