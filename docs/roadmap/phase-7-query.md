@@ -372,7 +372,7 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
 | 7 | Projection | `query/projection.rs` | — | Done |
 | 8 | Planner and executor | `query/{plan,exec}.rs`: `plan`, `find`, `count` | Ch. 1 Data Files and Index Files; Ch. 2 B-Tree Basics | Done |
 | 9 | REPL | `query`, `count`, `explain`; `insert`/`replace` use Extended JSON | — | Done |
-| 10 | Docs | ADRs accepted, README, AGENTS.md section 9 | — | Planned |
+| 10 | Docs | ADRs accepted, README, AGENTS.md section 9 | — | Done |
 
 ### Step 0: ADRs and roadmap
 
@@ -610,3 +610,19 @@ Summary of steps 12 to 18. Details are expanded in step 11 when 7b starts.
   corner cases).
 - `$`-prefixed document keys cannot be queried.
 - No array update operators, no positional paths, no upsert.
+- Clause limit: a field with a literal counts 1, each operator counts 1, each
+  filter inside `$and`/`$or`/`$nor` counts 1, and the logical key counts 0.
+- Several operators on one field are ANDed per operator, not per array
+  element: `{"t": [1, 5]}` matches `{"$gt": 2, "$lt": 4}`. Per-element matching
+  needs `$elemMatch` (out of scope).
+- Nested `$not` is accepted. Its depth is bounded by `MAX_DEPTH`.
+- Field paths are re-parsed (split, no allocation) on every evaluation. A
+  compiled form is a follow-up with its own owned-data ADR.
+- The planner narrows only on top-level `_id` uuid `$eq` and range operators.
+  Any other `_id` operator (for example `$ne`) makes the plan a CollectionScan.
+- Projection: an inclusion that leaves a parent empty keeps `{}`. `"_id": 1`
+  alone returns only `_id`.
+- `Trail`, `Segment` and `render` are duplicated between `src/catalog/schema.rs`
+  and `src/query/filter.rs`. Unify later.
+- REPL: `scan` and `query` lines are `<uuid> : <doc>`. Only the JSON body (not
+  the whole line) can be inserted again.

@@ -188,7 +188,7 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | Validation            | Per-model JSON Schema subset (ten type names), checked on insert and replace, fixed at creation (ADR 0011) |
 | Document format       | Custom binary format, in-place field access           |
 | Document `_id`        | UUID                                                  |
-| Query language        | JSON filters (MongoDB-style), aggregations in scope   |
+| Query language | JSON filters (MongoDB-style) over borrowed documents, `_id` planner, push executor; aggregations in Phase 10 (ADR 0012) |
 | Indexes               | Single-field, compound, unique, early on              |
 | Transactions          | ACID, multi-document                                  |
 | Networking            | Async `tokio`, custom binary protocol                 |
@@ -203,7 +203,7 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | REPL storage | REPL data in a database file (`repl.db` by default) with the catalog at page 1; models are found by name (`create-model`, `drop-model`, `insert`, `replace` takes an id, `find`, `delete`, `scan`); `set`/`get` removed; in-memory store removed; writes are durable through the WAL (no checkpoint per write), `checkpoint` command, recovery reported on open, a `-wal` without its database is refused (`StaleWal`) |
 | Buffer pool | CLOCK page cache inside the pager, 1024 frames by default (`set_pool_capacity`, 0 = no cache), copy-out reads, committed pages written back on eviction or checkpoint, uncommitted pages stay in the op map (no-steal), `RefCell` until Phase 9 (ADR 0007) |
 | Document format | Version byte + container (u32 len, u32 count, 15-byte entries, key area, value area), keys sorted, LE except UUID, 10 types, 16 MiB / depth 100 limits, eager parse then borrowed reads; `_id` UUID v7 as the 16-byte B+Tree key and inside the document (ADR 0008) |
-| JSON input | serde_json streaming visitor into DocumentBuilder, no tree; hand-written output with $uuid/$binary/$date/$float (ADR 0009) |
+| JSON input | serde_json streaming visitor into DocumentBuilder, no tree; extended JSON ($uuid/$date/$binary/$float) is an opt-in mode for queries and REPL insert/replace, catalog stays plain; hand-written output (ADR 0009, amendment 1) |
 | Platforms | Target: Linux, macOS and Windows. Today the code is unix-only (`std::os::unix::fs::FileExt` in the pager and WAL; CI runs on Ubuntu only). New code must not add platform-specific code without a `shortcut:` comment and an entry in the cross-platform open decision below |
 
 ## 10. Open decisions

@@ -1,6 +1,6 @@
 # 0012. Query language
 
-- Status: proposed (Phase 7, step 0, 2026-12-01)
+- Status: accepted (Phase 7, step 10, 2026-12-02)
 - Date: 2026-12-01
 
 ## Context

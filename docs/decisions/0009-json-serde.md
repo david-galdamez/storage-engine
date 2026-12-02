@@ -101,7 +101,7 @@ Facts that constrain the choice:
 
 ## Amendment 1 (2026-12-01): extended JSON input
 
-- Status: proposed (Phase 7, step 0, 2026-12-01)
+- Status: accepted (Phase 7, step 10, 2026-12-02)
 
 Phase 7 filters, projections and updates are JSON text. They must accept the
 same typed values that `Display` writes (`$uuid`, `$date`, `$binary`,
