@@ -16,6 +16,7 @@ use std::fmt;
 use serde::Deserializer as _;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
+use super::order::u64_to_f64;
 use super::{DocumentBuilder, DocumentError, DocumentRef, ObjectRef, Value};
 
 /// Streams the members of one top-level JSON object into `b`'s open object:
@@ -66,14 +67,6 @@ impl Sink<'_, '_> {
             E::custom("document builder error")
         })
     }
-}
-
-/// `u64` to `f64` with round-to-nearest-even, without `as`: the high and low
-/// halves are exact in `f64`, and the fused multiply-add rounds once.
-fn u64_to_f64(v: u64) -> f64 {
-    let hi = u32::try_from(v >> 32).unwrap_or(u32::MAX);
-    let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(u32::MAX);
-    f64::from(hi).mul_add(4_294_967_296.0, f64::from(lo))
 }
 
 /// The members of an object (already open in the builder) until its end.

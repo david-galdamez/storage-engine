@@ -128,6 +128,25 @@ pub enum Value<'a> {
     Datetime(i64),
 }
 
+impl Value<'_> {
+    /// The ADR 0008 type name of this value (one of [`TYPE_NAMES`](super::TYPE_NAMES)).
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Int64(_) => "int64",
+            Value::Float64(_) => "float64",
+            Value::String(_) => "string",
+            Value::Binary(_) => "binary",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+            Value::Uuid(_) => "uuid",
+            Value::Datetime(_) => "datetime",
+        }
+    }
+}
+
 /// A validated object: entries sorted by key bytes, no duplicates.
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectRef<'a>(Container<'a>);
