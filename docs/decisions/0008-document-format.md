@@ -312,7 +312,8 @@ Strings support every escape, including `\u` surrogate pairs, and are
 borrowed when there is no escape. Depth is limited. Output (`Display` for
 `DocumentRef`): uuid, binary and datetime print as `{"$uuid":"..."}`,
 `{"$binary":"<hex>"}`, `{"$date":ms}`; NaN and infinities as
-`{"$float":"NaN"}`, and so on. Input does not accept these extended forms. A
+`{"$float":"NaN"}`, and so on. Input does not accept these extended forms by
+default. ADR 0009 amendment 1 adds an opt-in extended input mode. A
 user-given `_id` is a duplicate-key error.
 
 ### Where it lives
@@ -357,8 +358,14 @@ is Phase 8.
   and key encoding for types other than `_id` (Phase 8); in-place or partial
   updates (an update rewrites the whole document); a field-name dictionary,
   compression, varints, a compact v2; decimal, regex and timestamp types;
-  extended JSON as input; REPL delete or update of documents; zero-copy reads
+  extended JSON as input (ADR 0009 amendment 1 adds it as an opt-in mode);
+  REPL delete or update of documents; zero-copy reads
   from page guards (Phase 9); a monotonic counter within one millisecond for
   v7; any change to the file header, the WAL or the engine trait.
 - No new dependency except serde and serde_json for JSON input (ADR 0009),
   no `unsafe`, no format change of the pager file or the WAL. No owned-data ADR: `DocumentRef` and `Value<'a>` borrow everything.
+- Phase 7 follow-up (2026-12-01, ADR 0012): the two notes that Phase 7 closes,
+  value equality (the `Value` doc in `reader.rs`) and array fan-out (the
+  `get_path` doc), are resolved by ADR 0012. Equality and order come from
+  `document::order::compare`, and fan-out comes from the query layer's
+  `visit_path`. `get_path` keeps its one-path behavior.

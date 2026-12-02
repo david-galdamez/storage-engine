@@ -98,3 +98,37 @@ Facts that constrain the choice:
   or more.
 - The public error type now exposes a `serde_json` type. A major change in
   `serde_json` would reach the document API.
+
+## Amendment 1 (2026-12-01): extended JSON input
+
+- Status: proposed (Phase 7, step 0, 2026-12-01)
+
+Phase 7 filters, projections and updates are JSON text. They must accept the
+same typed values that `Display` writes (`$uuid`, `$date`, `$binary`,
+`$float`), so that output can be sent back in. This amendment makes the
+extended forms an input mode. It does not change the default input or the
+writer.
+
+- `json::JsonMode` has two values: `Plain` (the current behavior) and
+  `Extended`. `json::parse_into_mode(input, b, mode)` takes the mode.
+  `parse_into` keeps its signature and calls it with `Plain`.
+- In `Extended` mode, an object whose first key is `$uuid`, `$date`, `$binary`
+  or `$float` must have exactly that one key. The value is then checked:
+  - `$uuid`: a string in the 8-4-4-4-12 hex form;
+  - `$date`: an `i64` number of milliseconds;
+  - `$binary`: a hex string (either case);
+  - `$float`: one of `"NaN"`, `"Infinity"`, `"-Infinity"`.
+- Any other `$` key is an ordinary key. `{"$foo": 1}` stays an object in both
+  modes. The root object is never an extended form.
+- The mode is still streaming. The visitor reads the first key before it calls
+  `begin_object`, so no owned string is built.
+- Errors use a new variant, `DocumentError::Extended(&'static str)`, which
+  names the rule that failed.
+- Users: filters, projections, updates, and the REPL `insert` and `replace`
+  (owner decision 6). That change lets the output of `scan` and `query` be
+  inserted again. The catalog schema parse (`src/catalog/descriptor.rs`) stays
+  `Plain`.
+
+Consequence: in `Extended` mode, a user object such as `{"$date": 5}` cannot
+be stored as an ordinary object. This is accepted, because `$` keys are
+reserved for operators (ADR 0012).
