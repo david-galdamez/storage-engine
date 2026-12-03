@@ -632,6 +632,9 @@ mod tests {
         let (dir, mut db) = open_temp()?;
         run_line("create-model m", &mut db)?;
         for a in 1..=4 {
+            // UUID v7 has random low bits: two ids in the same millisecond
+            // are not ordered, so wait for the clock to tick.
+            std::thread::sleep(std::time::Duration::from_millis(2));
             run_line(
                 &format!("insert m {{ \"a\" : {a}, \"b\" : \"x y\" }}"),
                 &mut db,
