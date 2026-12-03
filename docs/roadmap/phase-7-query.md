@@ -608,7 +608,7 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
 | 12 | Update check | `query/update.rs`: `Update::new` | — | Done |
 | 13 | Update apply | `Update::apply` (rebuild), `order::identical` | Ch. 3 Binary Encoding | Done |
 | 14 | Write hook and delete-many | `Database::write_model`, `check_document`, `delete_many` | Ch. 4 Propagating Splits and Merges; Ch. 5 Buffer Management | Done |
-| 15 | Update many and one | `update_many`, `update_one` | Ch. 5 Recovery | Planned |
+| 15 | Update many and one | `update_many`, `update_one` | Ch. 5 Recovery | Done |
 | 16 | Crash test | `tests/query_crash.rs` | Ch. 5 Recovery; ARIES | Planned |
 | 17 | REPL | `update-many`, `update-one`, `delete-many` | — | Planned |
 | 18 | Docs | ADR 0013 accepted, README, AGENTS.md section 9 | — | Planned |
@@ -776,6 +776,10 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
   - `update_one` takes the smallest matching `_id`; a no-op gives 1/0; no match
     gives 0/0;
   - `IdLookup` on a missing id gives 0/0.
+- Design choice: the private `Writer::on_match` now returns an `Action` enum
+  (`Continue`, `Write`, `Stop`, `WriteAndStop`) instead of `bool`. `update_one`
+  stops at the first match in `_id` order even if it is a no-op (matched=1,
+  modified=0).
 - Commit: `feat(query): add update_many and update_one`
 
 ### Step 16: Crash test
