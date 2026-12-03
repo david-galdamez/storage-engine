@@ -46,6 +46,20 @@ pub(crate) fn overlaps(a: &str, b: &str) -> bool {
     a.split('.').zip(b.split('.')).all(|(x, y)| x == y)
 }
 
+/// The keys from the root to the current field, as a linked list on the
+/// call stack (no allocation). Shared by projections and updates.
+pub(crate) struct Prefix<'t, 'd> {
+    pub(crate) parent: Option<&'t Self>,
+    pub(crate) key: &'d str,
+}
+
+impl Prefix<'_, '_> {
+    /// Consumes one segment per key, from the root; true if all are equal.
+    pub(crate) fn matches(&self, segs: &mut Split<'_, char>) -> bool {
+        self.parent.is_none_or(|p| p.matches(segs)) && segs.next() == Some(self.key)
+    }
+}
+
 /// Resolves `path` from `root` and calls `f(Some(value))` for each value
 /// reached and `f(None)` for each branch where the path is missing. Stops at
 /// the first `Break`.

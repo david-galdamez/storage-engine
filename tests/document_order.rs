@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use anyhow::{Context, ensure};
 use proptest::prelude::*;
-use storage_engine_rs::document::order::{bracket, compare, same_value};
+use storage_engine_rs::document::order::{bracket, compare, identical, same_value};
 use storage_engine_rs::document::{DocumentBuilder, DocumentRef, TYPE_NAMES, Uuid, Value};
 
 #[path = "support/doc_model.rs"]
@@ -256,7 +256,58 @@ fn object_order_ignores_insertion_order() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn identical_is_stricter_than_same_value() -> anyhow::Result<()> {
+    let obj = |v: Model| Model::Object(vec![("b".to_owned(), v)]);
+    let cases = [
+        (Model::Int64(1), f(1.0), false),
+        (f(0.0), f(-0.0), false),
+        (f(f64::NAN), f(f64::NAN), true),
+        (obj(Model::Int64(1)), obj(f(1.0)), false),
+        (obj(Model::Int64(1)), obj(Model::Int64(1)), true),
+        (
+            Model::Array(vec![Model::Int64(1)]),
+            Model::Array(vec![f(1.0)]),
+            false,
+        ),
+        (
+            Model::Object(vec![
+                ("a".to_owned(), Model::Null),
+                ("b".to_owned(), Model::Bool(true)),
+            ]),
+            Model::Object(vec![
+                ("b".to_owned(), Model::Bool(true)),
+                ("a".to_owned(), Model::Null),
+            ]),
+            true,
+        ),
+    ];
+    for (i, (a, b, want)) in cases.iter().enumerate() {
+        with_values([a, b], |vs| {
+            let (x, y) = (*vs.first().context("a")?, *vs.get(1).context("b")?);
+            ensure!(identical(x, y) == *want, "row {i}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 proptest! {
+    #[test]
+    fn identical_laws(a in model(), b in model()) {
+        with_values([&a, &b], |vs| {
+            let (x, y) = (*vs.first().context("a")?, *vs.get(1).context("b")?);
+            ensure!(identical(x, x), "reflexive");
+            ensure!(identical(x, y) == identical(y, x), "symmetric");
+            if identical(x, y) {
+                ensure!(same_value(x, y), "same_value");
+                ensure!(compare(x, y) == Ordering::Equal, "compare");
+            }
+            Ok(())
+        })
+        .map_err(fail)?;
+    }
+
     #[test]
     fn total_order_laws(a in model(), b in model(), c in model()) {
         with_values([&a, &b, &c], |vs| {

@@ -7,9 +7,7 @@
 //! of the input is classified against every path, so the cost is
 //! O(fields x paths) with no per-path allocation.
 
-use std::str::Split;
-
-use super::path::{FieldPath, overlaps};
+use super::path::{FieldPath, Prefix, overlaps};
 use super::{MAX_PROJECTION_PATHS, QueryError};
 use crate::document::{DocumentBuilder, ObjectRef, Value};
 
@@ -37,20 +35,6 @@ pub struct Projection<'p> {
     root: ObjectRef<'p>,
     mode: Mode,
     include_id: bool,
-}
-
-/// The keys from the root to the current field, as a linked list on the
-/// call stack (no allocation).
-struct Prefix<'t, 'd> {
-    parent: Option<&'t Self>,
-    key: &'d str,
-}
-
-impl Prefix<'_, '_> {
-    /// Consumes one segment per key, from the root; true if all are equal.
-    fn matches(&self, segs: &mut Split<'_, char>) -> bool {
-        self.parent.is_none_or(|p| p.matches(segs)) && segs.next() == Some(self.key)
-    }
 }
 
 fn invalid(path: &str, reason: &'static str) -> QueryError {
