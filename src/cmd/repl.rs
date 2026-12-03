@@ -13,6 +13,7 @@ use storage_engine_rs::query::{
     filter::Filter,
     plan::plan,
     projection::Projection,
+    update::Update,
 };
 use storage_engine_rs::storage::{
     btree::error::BTreeError,
@@ -259,20 +260,58 @@ fn run_query(
     Ok(())
 }
 
-fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<bool> {
+/// Runs `update-many`, `update-one` or `delete-many` on already split
+/// arguments. Updates need a filter and an update; `delete-many` only a filter.
+fn run_write(
+    command: &str,
+    model: &str,
+    json: [Option<&str>; 2],
+    extra: usize,
+    db: &mut Database,
+    out: &mut impl Write,
+) -> ReplResult<()> {
+    let wrong = || ReplError::Input(format!("wrong arguments for {command}"));
+    let (mut filter_buf, mut update_buf) = (Vec::new(), Vec::new());
+    let filter_text = json[0].ok_or_else(wrong)?;
+    if extra != 0 || (command == "delete-many") != json[1].is_none() {
+        return Err(wrong());
+    }
+    query::parse_json(filter_text, &mut filter_buf)?;
+    let filter = Filter::new(DocumentRef::parse(&filter_buf)?.root())?;
+    if let Some(text) = json[1] {
+        query::parse_json(text, &mut update_buf)?;
+        let update = Update::new(DocumentRef::parse(&update_buf)?.root())?;
+        let result = if command == "update-one" {
+            exec::update_one(db, model, &filter, &update)?
+        } else {
+            exec::update_many(db, model, &filter, &update)?
+        };
+        writeln!(
+            out,
+            "matched={} modified={}",
+            result.matched, result.modified
+        )?;
+    } else {
+        writeln!(out, "deleted={}", exec::delete_many(db, model, &filter)?)?;
+    }
+    Ok(())
+}
+
+/// Runs `line` if it is a command with raw JSON arguments. Returns whether it did.
+fn raw_response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<bool> {
     // Raw path: the JSON text is kept intact, unlike with shlex.
     if let Some((model, json)) = raw_args(line, "insert") {
         insert(model, json, db, out)?;
-        return Ok(false);
+        return Ok(true);
     }
     if let Some((model, id, json)) = raw_args2(line, "replace") {
         replace(model, id, json, db, out)?;
-        return Ok(false);
+        return Ok(true);
     }
     if let Some((name, schema)) = raw_args(line, "create-model") {
         db.create_model(name, Some(schema))?;
         writeln!(out, "OK")?;
-        return Ok(false);
+        return Ok(true);
     }
     for command in ["query", "count", "explain"] {
         if let Some((model, rest)) = raw_args(line, command) {
@@ -280,8 +319,24 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
             let words =
                 shlex::split(tail).ok_or(ReplError::Input(String::from("Invalid quoting")))?;
             run_query(command, model, json, &words, db, out)?;
-            return Ok(false);
+            return Ok(true);
         }
+    }
+    for command in ["update-many", "update-one", "delete-many"] {
+        if let Some((model, rest)) = raw_args(line, command) {
+            let (json, tail) = split_json(rest)?;
+            let words =
+                shlex::split(tail).ok_or(ReplError::Input(String::from("Invalid quoting")))?;
+            run_write(command, model, json, words.len(), db, out)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<bool> {
+    if raw_response(line, db, out)? {
+        return Ok(false);
     }
     let args = shlex::split(line).ok_or(ReplError::Input(String::from("Invalid quoting")))?;
     let cli = commands::Cmd::try_parse_from(args)?;
@@ -341,27 +396,62 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
         commands::Command::Explain { model, filter } => {
             run_query("explain", &model, [Some(&filter), None], NO_WORDS, db, out)?;
         }
+        commands::Command::UpdateMany {
+            model,
+            filter,
+            update,
+        } => run_write(
+            "update-many",
+            &model,
+            [Some(&filter), Some(&update)],
+            0,
+            db,
+            out,
+        )?,
+        commands::Command::UpdateOne {
+            model,
+            filter,
+            update,
+        } => run_write(
+            "update-one",
+            &model,
+            [Some(&filter), Some(&update)],
+            0,
+            db,
+            out,
+        )?,
+        commands::Command::DeleteMany { model, filter } => {
+            run_write("delete-many", &model, [Some(&filter), None], 0, db, out)?;
+        }
         commands::Command::Verify => verify(db, out)?,
-        commands::Command::Checkpoint => {
-            let before = db.engine().pager().wal().end();
-            db.engine_mut().pager_mut().checkpoint()?;
-            let after = db.engine().pager().wal().end();
-            writeln!(out, "OK wal_bytes={before}->{after}")?;
-        }
-        commands::Command::Stats => {
-            let s = db.engine().pager().pool_stats()?;
-            writeln!(
-                out,
-                "OK hits={} misses={} evictions={} write_backs={}",
-                s.hits, s.misses, s.evictions, s.write_backs
-            )?;
-        }
+        commands::Command::Checkpoint => checkpoint(db, out)?,
+        commands::Command::Stats => stats(db, out)?,
         commands::Command::Exit => {
             return Ok(true);
         }
     }
 
     Ok(false)
+}
+
+/// Writes every logged operation to the database file and empties the WAL.
+fn checkpoint(db: &mut Database, out: &mut impl Write) -> ReplResult<()> {
+    let before = db.engine().pager().wal().end();
+    db.engine_mut().pager_mut().checkpoint()?;
+    let after = db.engine().pager().wal().end();
+    writeln!(out, "OK wal_bytes={before}->{after}")?;
+    Ok(())
+}
+
+/// Prints the buffer pool counters.
+fn stats(db: &Database, out: &mut impl Write) -> ReplResult<()> {
+    let s = db.engine().pager().pool_stats()?;
+    writeln!(
+        out,
+        "OK hits={} misses={} evictions={} write_backs={}",
+        s.hits, s.misses, s.evictions, s.write_backs
+    )?;
+    Ok(())
 }
 
 /// Checks the catalog and every model tree and prints the totals.
@@ -622,6 +712,103 @@ mod tests {
         )?;
         let r = run_line("explain m", &mut db);
         check_eq(&is_err(&r, |_| true), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn update_many_with_spaces_and_date() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        let out = run_line(
+            "update-many m { \"a\" : { \"$gt\" : 2 } } { \"$set\" : { \"d\" : { \"$date\" : 1700000000000 }, \"b\" : \"p q\" } }",
+            &mut db,
+        )?
+        .1;
+        check_eq(&out, &"matched=2 modified=2\n")?;
+        check_eq(
+            &run_line("count m { \"d\" : { \"$date\" : 1700000000000 } }", &mut db)?.1,
+            &"2\n",
+        )?;
+        let out = run_line(
+            "update-many m { \"a\" : 1 } { \"$set\" : { \"a\" : 1 } }",
+            &mut db,
+        )?
+        .1;
+        check_eq(&out, &"matched=1 modified=0\n")?;
+        Ok(())
+    }
+
+    #[test]
+    fn update_one_touches_first_match_only() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        let out = run_line(
+            "update-one m { \"a\" : { \"$gt\" : 0 } } { \"$inc\" : { \"a\" : 10 } }",
+            &mut db,
+        )?
+        .1;
+        check_eq(&out, &"matched=1 modified=1\n")?;
+        check_eq(&run_line("count m { \"a\" : 11 }", &mut db)?.1, &"1\n")?;
+        Ok(())
+    }
+
+    #[test]
+    fn update_quoted_syntax_works() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        let out = run_line("update-many m '{\"a\":1}' '{\"$set\":{\"a\":9}}'", &mut db)?.1;
+        check_eq(&out, &"matched=1 modified=1\n")?;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_update_names_reason() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        let r = run_line(
+            "update-many m { \"a\" : 1 } { \"$bogus\" : { \"a\" : 1 } }",
+            &mut db,
+        );
+        check_eq(&is_err(&r, |e| matches!(e, ReplError::Query(_))), &true)?;
+        let msg = r.err().map_or_else(String::new, |e| e.to_string());
+        check_eq(&msg.starts_with("Query error: "), &true)?;
+        check_eq(&msg.contains("bogus"), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn write_commands_check_argument_count() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        for line in [
+            "update-many m { \"a\" : 1 }",
+            "update-one m { \"a\" : 1 }",
+            "update-many m { \"a\" : 1 } { \"$set\" : { \"a\" : 2 } } { \"x\" : 1 }",
+            "update-many m { \"a\" : 1 } { \"$set\" : { \"a\" : 2 } } extra",
+            "delete-many m { \"a\" : 1 } { \"a\" : 2 }",
+            "delete-many m { \"a\" : 1 } extra",
+        ] {
+            let r = run_line(line, &mut db);
+            check_eq(&is_err(&r, |e| matches!(e, ReplError::Input(_))), &true)?;
+        }
+        check_eq(&run_line("count m", &mut db)?.1, &"4\n")?;
+        Ok(())
+    }
+
+    #[test]
+    fn delete_many_requires_a_filter() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        let r = run_line("delete-many m", &mut db);
+        check_eq(&is_err(&r, |e| matches!(e, ReplError::Parse(_))), &true)?;
+        check_eq(&run_line("count m", &mut db)?.1, &"4\n")?;
+        Ok(())
+    }
+
+    #[test]
+    fn delete_many_with_filter_and_with_empty_object() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        check_eq(
+            &run_line("delete-many m { \"a\" : { \"$lte\" : 2 } }", &mut db)?.1,
+            &"deleted=2\n",
+        )?;
+        check_eq(&run_line("count m", &mut db)?.1, &"2\n")?;
+        check_eq(&run_line("delete-many m {}", &mut db)?.1, &"deleted=2\n")?;
+        check_eq(&run_line("count m", &mut db)?.1, &"0\n")?;
         Ok(())
     }
 

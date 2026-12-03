@@ -144,3 +144,50 @@ fn query_finds_persisted_documents_after_restart() -> anyhow::Result<()> {
     anyhow::ensure!(out.contains("2\n"), "missing count: {out:?}");
     Ok(())
 }
+
+#[test]
+fn killed_after_update_many_keeps_the_update() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    run_repl(
+        &db,
+        "create-model m\ninsert m { \"a\" : 1 }\ninsert m { \"a\" : 2 }\nexit\n",
+    )?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdin"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+    stdin
+        .write_all(b"update-many m { \"a\" : { \"$gte\" : 1 } } { \"$set\" : { \"z\" : 7 } }\n")?;
+    stdin.flush()?;
+
+    // Stdin stays open, so read until the result line arrived.
+    let mut seen = String::new();
+    let mut chunk = [0u8; 256];
+    while !seen.contains("matched=2 modified=2\n") {
+        let n = stdout.read(&mut chunk)?;
+        anyhow::ensure!(n != 0, "repl closed stdout early: {seen:?}");
+        seen.push_str(&String::from_utf8_lossy(chunk.get(..n).unwrap_or_default()));
+    }
+    child.kill()?;
+    child.wait()?;
+    drop(stdin);
+
+    let out = run_repl(&db, "query m { \"z\" : 7 }\ncount m { \"z\" : 7 }\n")?;
+    anyhow::ensure!(
+        out.starts_with("recovered 1 operation "),
+        "unexpected output: {out:?}"
+    );
+    anyhow::ensure!(out.matches("\"z\":7").count() == 2, "update lost: {out:?}");
+    anyhow::ensure!(out.contains("2\n"), "missing count: {out:?}");
+    Ok(())
+}

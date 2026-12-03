@@ -53,6 +53,22 @@ pub enum Command {
     },
     /// Print the plan used to run a filter
     Explain { model: String, filter: String },
+    /// Update every document that matches a filter: `update-many <model>
+    /// <filter> <update>` (JSON objects; `$set`, `$unset`, `$inc`)
+    UpdateMany {
+        model: String,
+        filter: String,
+        update: String,
+    },
+    /// Update the first document that matches a filter: `update-one <model>
+    /// <filter> <update>`
+    UpdateOne {
+        model: String,
+        filter: String,
+        update: String,
+    },
+    /// Remove every document that matches a filter (`{}` removes all)
+    DeleteMany { model: String, filter: String },
     /// Check the catalog and every model tree, and the page accounting
     Verify,
     /// Write every logged operation to the database file and empty the WAL

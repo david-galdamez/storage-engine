@@ -610,7 +610,7 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
 | 14 | Write hook and delete-many | `Database::write_model`, `check_document`, `delete_many` | Ch. 4 Propagating Splits and Merges; Ch. 5 Buffer Management | Done |
 | 15 | Update many and one | `update_many`, `update_one` | Ch. 5 Recovery | Done |
 | 16 | Crash test | `tests/query_crash.rs` | Ch. 5 Recovery; ARIES | Done |
-| 17 | REPL | `update-many`, `update-one`, `delete-many` | — | Planned |
+| 17 | REPL | `update-many`, `update-one`, `delete-many` | — | Done |
 | 18 | Docs | ADR 0013 accepted, README, AGENTS.md section 9 | — | Planned |
 
 ### Step 11: ADR and roadmap
@@ -810,6 +810,10 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
   update message, wrong argument count, missing filter on `delete-many`,
   `delete-many` with `{}`); `tests/repl.rs`: SIGKILL after `update-many` printed
   its result, then after restart `query` shows the update.
+- To stay under clippy's `too_many_lines` limit without `#[allow]`, `response`
+  in `src/cmd/repl.rs` was split: the raw-path block moved to `raw_response`,
+  and the Checkpoint and Stats arm bodies moved to `checkpoint` and `stats`
+  (behavior unchanged).
 - Commit: `feat(repl): add update-many, update-one and delete-many`
 
 ### Step 18: Docs
