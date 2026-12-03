@@ -609,7 +609,7 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
 | 13 | Update apply | `Update::apply` (rebuild), `order::identical` | Ch. 3 Binary Encoding | Done |
 | 14 | Write hook and delete-many | `Database::write_model`, `check_document`, `delete_many` | Ch. 4 Propagating Splits and Merges; Ch. 5 Buffer Management | Done |
 | 15 | Update many and one | `update_many`, `update_one` | Ch. 5 Recovery | Done |
-| 16 | Crash test | `tests/query_crash.rs` | Ch. 5 Recovery; ARIES | Planned |
+| 16 | Crash test | `tests/query_crash.rs` | Ch. 5 Recovery; ARIES | Done |
 | 17 | REPL | `update-many`, `update-one`, `delete-many` | — | Planned |
 | 18 | Docs | ADR 0013 accepted, README, AGENTS.md section 9 | — | Planned |
 
