@@ -1,5 +1,8 @@
-//! Push executor for `find` and `count` (ADR 0012, section 5). It uses only
-//! the public `Database::find` and `Database::scan`.
+//! Push executor for `find`, `count` and `delete_many`.
+//!
+//! `find` and `count` (ADR 0012, section 5) use only the public
+//! `Database::find` and `Database::scan`. The write loop (ADR 0013) uses
+//! `Database::write_model`.
 
 use std::ops::{Bound, ControlFlow};
 
@@ -7,9 +10,12 @@ use super::QueryError;
 use super::filter::Filter;
 use super::plan::{Plan, plan};
 use super::projection::Projection;
-use crate::catalog::Database;
+use crate::catalog::database::ModelRef;
+use crate::catalog::{CatalogError, Database};
 use crate::document::{DocumentRef, Uuid};
+use crate::storage::btree::overflow::read_value;
 use crate::storage::engine::{Direction, EngineCursor};
+use crate::storage::pager::disk::Pager;
 
 /// Options of [`find`].
 #[derive(Debug, Clone, Copy)]
@@ -134,4 +140,133 @@ pub fn count(db: &Database, model: &str, filter: &Filter<'_>) -> Result<u64, Que
         n = n.saturating_add(1);
     }
     Ok(n)
+}
+
+/// What a write loop does with each match. A trait and not two closures,
+/// because an update needs the same output buffer in both phases.
+trait Writer {
+    /// Called for each document that matches, while the cursor is alive.
+    /// `doc` is `None` when the scan reads keys only. Returns whether the
+    /// document must be written.
+    fn on_match(&mut self, doc: Option<DocumentRef<'_>>) -> Result<bool, QueryError>;
+
+    /// Writes the document `id`, after the cursor has been dropped.
+    fn write(&mut self, pager: &mut Pager, model: ModelRef<'_>, id: Uuid)
+    -> Result<(), QueryError>;
+}
+
+/// Scans `model` forward over the keys of `plan`, and for each match asked for
+/// by `w.on_match` calls `w.write`. All inside the caller's one `atomic`.
+///
+/// The cursor borrows the pager, so it cannot be alive during a write. The
+/// loop takes the id of the match out of the cursor scope (only a `Uuid`, never
+/// a `DocumentRef`), drops the cursor, writes, and reopens it from
+/// `Excluded(id)`. That costs one extra descent per write (ADR 0013). `_id`
+/// never changes, so a document is visited once. `keys_only` skips the value
+/// read, and `w.on_match` gets `None`.
+fn write_scan(
+    pager: &mut Pager,
+    model: ModelRef<'_>,
+    plan: Plan,
+    filter: &Filter<'_>,
+    keys_only: bool,
+    w: &mut impl Writer,
+) -> Result<(), QueryError> {
+    // Allowed owned buffer (ADR 0012): the reused value buffer.
+    let mut buf = Vec::new();
+
+    let (lower, upper) = match plan {
+        Plan::IdLookup(id) => {
+            if model.tree.get(pager, id.as_bytes(), &mut buf)? {
+                let doc = DocumentRef::parse(&buf)?;
+                if filter.matches(doc.root()) && w.on_match(Some(doc))? {
+                    w.write(pager, model, id)?;
+                }
+            }
+            return Ok(());
+        }
+        Plan::IdRange { lower, upper } => (lower, upper),
+        Plan::CollectionScan => (Bound::Unbounded, Bound::Unbounded),
+    };
+
+    let mut last: Option<Uuid> = None;
+    loop {
+        let from = last.as_ref().map_or_else(
+            || key_bound(&lower),
+            |id| Bound::Excluded(id.as_bytes().as_slice()),
+        );
+        let found: Option<Uuid> = {
+            let mut cursor =
+                model
+                    .tree
+                    .range(pager, from, key_bound(&upper), Direction::Forward)?;
+            loop {
+                let Some(cell) = cursor.next_entry()? else {
+                    break None;
+                };
+                let key: [u8; 16] = cell.key.try_into().map_err(|_| CatalogError::IdMismatch)?;
+                let id = Uuid::from_bytes(key);
+                if keys_only {
+                    if w.on_match(None)? {
+                        break Some(id);
+                    }
+                    continue;
+                }
+                buf.clear();
+                read_value(pager, cell.value, &mut buf)?;
+                let doc = DocumentRef::parse(&buf)?;
+                if filter.matches(doc.root()) && w.on_match(Some(doc))? {
+                    break Some(id);
+                }
+            }
+        };
+        let Some(id) = found else {
+            return Ok(());
+        };
+        w.write(pager, model, id)?;
+        last = Some(id);
+    }
+}
+
+/// Deletes the documents of `model` that match `filter` and returns how many.
+///
+/// It is one pager operation, all or nothing: an error aborts the whole call,
+/// so no document is deleted. Does not sync.
+///
+/// With an empty filter the scan reads keys only, so no overflow page is read
+/// to find what to delete.
+///
+/// # Errors
+/// `Catalog` (for example `ModelNotFound`, or `IdMismatch` for a key that is
+/// not 16 bytes), `Engine` or `Document` (a corrupt document), or `Pager`.
+pub fn delete_many(db: &mut Database, model: &str, filter: &Filter<'_>) -> Result<u64, QueryError> {
+    struct Delete {
+        deleted: u64,
+    }
+    impl Writer for Delete {
+        fn on_match(&mut self, _doc: Option<DocumentRef<'_>>) -> Result<bool, QueryError> {
+            Ok(true)
+        }
+
+        fn write(
+            &mut self,
+            pager: &mut Pager,
+            model: ModelRef<'_>,
+            id: Uuid,
+        ) -> Result<(), QueryError> {
+            if !model.tree.delete(pager, id.as_bytes())? {
+                return Err(CatalogError::NotFound.into());
+            }
+            self.deleted = self.deleted.saturating_add(1);
+            Ok(())
+        }
+    }
+
+    let plan = plan(filter);
+    let keys_only = filter.root().is_empty();
+    db.write_model(model, |pager, m| {
+        let mut w = Delete { deleted: 0 };
+        write_scan(pager, m, plan, filter, keys_only, &mut w)?;
+        Ok(w.deleted)
+    })
 }
