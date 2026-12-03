@@ -8,13 +8,13 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 6 are done, and Phase 7a (the read path) is done: an
-> on-disk pager with a buffer pool, a persistent B+Tree behind a
-> `StorageEngine` trait, a write-ahead log that makes every B+Tree operation
-> atomic and durable across crashes, a binary document format with a UUID v7
-> `_id` and JSON input and output, a catalog of models with per-model validation
-> schemas, and JSON filters and projections, tested through a REPL. Nothing here
-> is production-ready. The project has no final name yet.
+> **Status:** Phases 0 to 7 are done: an on-disk pager with a buffer pool, a
+> persistent B+Tree behind a `StorageEngine` trait, a write-ahead log that makes
+> every B+Tree operation atomic and durable across crashes, a binary document
+> format with a UUID v7 `_id` and JSON input and output, a catalog of models with
+> per-model validation schemas, JSON filters and projections, and partial
+> updates with `delete_many`, tested through a REPL. Nothing here is
+> production-ready. The project has no final name yet.
 
 ---
 
@@ -91,8 +91,28 @@ to write:
 ```
 
 Aggregations (`$match`, `$group`, `$sort`, `$project`, ...) are planned for
-Phase 10. Sorting by any field other than `_id`, `$regex`, `$elemMatch` and
-partial updates are not supported yet.
+Phase 10. Sorting by any field other than `_id`, `$regex` and `$elemMatch` are
+not supported yet.
+
+### Updates
+
+An update changes documents without a full `replace`. It is JSON with one or
+more of these operators, each taking dotted paths:
+
+- `$set`: sets a field, creating missing parent objects.
+- `$unset`: removes a field.
+- `$inc`: adds a number to an `int64` or `float64` field. A missing field starts
+  at the increment.
+
+```json
+{ "$set": { "address.city": "Lima", "status": "active" }, "$unset": { "temp": 1 }, "$inc": { "visits": 1 } }
+```
+
+`_id` cannot be changed, and paths go through objects only, not arrays. Any
+other operator is rejected. A changed document is rebuilt and checked against
+the model's schema before it is written. `update_many` and `delete_many` are one
+atomic operation: every match changes, or none does, and one WAL record covers
+the whole write (ADR 0013).
 
 ### Validation
 
@@ -162,7 +182,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 4     | Buffer pool / page cache                                                  | Done        |
 | 5     | Binary document format with in-place field access, UUID `_id`             | Done        |
 | 6     | Databases, models (collections), catalog and per-model validation         | Done        |
-| 7     | [Query engine: JSON filters and projections](docs/roadmap/phase-7-query.md) | 7a done (read path), 7b planned |
+| 7     | [Query engine: JSON filters, projections and partial updates](docs/roadmap/phase-7-query.md) | Done        |
 | 8     | Secondary indexes: single-field, compound, unique                         | Planned     |
 | 9     | ACID transactions (concurrency control: MVCC vs. locking, to be decided)  | Planned     |
 | 10    | Aggregation pipeline                                                      | Planned     |
@@ -191,6 +211,9 @@ $ insert <model> <json>
 $ replace <model> <id> <json>
 $ find <model> <id>
 $ delete <model> <id>
+$ update-many <model> <filter> <update>
+$ update-one <model> <filter> <update>
+$ delete-many <model> <filter>
 $ scan <model>
 $ query <model> [<filter>] [<projection>] [skip N] [limit N] [reverse]
 $ count <model> [<filter>]
@@ -238,8 +261,13 @@ each page of the file is in a tree or on the free list. It prints `OK height=.. 
 A `repl.db` written before Phase 6 has no catalog and is refused with
 `NoCatalog`.
 
-Each change (`create-model`, `drop-model`, `insert`, `replace` and `delete`) is
-one atomic operation: when the REPL shows its result, the change is durable in
+`update-many <model> <filter> <update>` and `update-one <model> <filter> <update>`
+apply an update (see [Updates](#updates)) and print `matched=N modified=M`.
+`delete-many <model> <filter>` prints `deleted=N`. The filter is required, so
+type `{}` to delete every document.
+
+Each change (`create-model`, `drop-model`, `insert`, `replace`, `delete`,
+`update-many`, `update-one` and `delete-many`) is one atomic operation: when the REPL shows its result, the change is durable in
 the WAL. `checkpoint` writes the logged operations into the
 database file and empties the WAL; it prints `OK wal_bytes=X->Y`. A clean `exit`
 checkpoints too. If the REPL is killed, the next start replays the WAL and

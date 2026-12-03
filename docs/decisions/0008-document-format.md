@@ -369,3 +369,7 @@ is Phase 8.
   `get_path` doc), are resolved by ADR 0012. Equality and order come from
   `document::order::compare`, and fan-out comes from the query layer's
   `visit_path`. `get_path` keeps its one-path behavior.
+- Phase 7b note (2026-12-03, ADR 0013): partial updates (`$set`, `$unset`,
+  `$inc`) still rewrite the whole document. The changed document is rebuilt
+  with `DocumentBuilder` and written as a new value. No in-place update was
+  added, so the format and the out-of-scope list above are unchanged.

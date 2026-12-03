@@ -142,6 +142,10 @@ The type names are the ten document types of ADR 0008.
 - A valid insert allocates nothing in the validator; a failure allocates one
   path `String`.
 - Every insert and replace walks the schema (no compile, no cache).
+- Phase 7b note (2026-12-03, ADR 0013): validation also runs on updates. Each
+  document changed by `update_one` or `update_many` goes through the same
+  check before it is written, so the "insert and replace only" rule above no
+  longer holds for updates.
 - Schemas are fixed at creation. Changing a schema, re-checking existing
   documents and value constraints are follow-ups.
 - The keyword set is fixed and unknown keywords are rejected, so the language

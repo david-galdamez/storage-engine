@@ -7,9 +7,7 @@
 //! of the input is classified against every path, so the cost is
 //! O(fields x paths) with no per-path allocation.
 
-use std::str::Split;
-
-use super::path::FieldPath;
+use super::path::{FieldPath, Prefix, overlaps};
 use super::{MAX_PROJECTION_PATHS, QueryError};
 use crate::document::{DocumentBuilder, ObjectRef, Value};
 
@@ -39,20 +37,6 @@ pub struct Projection<'p> {
     include_id: bool,
 }
 
-/// The keys from the root to the current field, as a linked list on the
-/// call stack (no allocation).
-struct Prefix<'t, 'd> {
-    parent: Option<&'t Self>,
-    key: &'d str,
-}
-
-impl Prefix<'_, '_> {
-    /// Consumes one segment per key, from the root; true if all are equal.
-    fn matches(&self, segs: &mut Split<'_, char>) -> bool {
-        self.parent.is_none_or(|p| p.matches(segs)) && segs.next() == Some(self.key)
-    }
-}
-
 fn invalid(path: &str, reason: &'static str) -> QueryError {
     QueryError::InvalidProjection {
         path: path.to_owned(),
@@ -69,11 +53,6 @@ const fn flag(v: Value<'_>) -> Option<bool> {
         Value::Int64(0) => Some(false),
         _ => None,
     }
-}
-
-/// True when one path is a segment-wise prefix of the other (or equal).
-fn collides(a: &str, b: &str) -> bool {
-    a.split('.').zip(b.split('.')).all(|(x, y)| x == y)
 }
 
 impl<'p> Projection<'p> {
@@ -111,7 +90,7 @@ impl<'p> Projection<'p> {
         // O(n^2) over at most MAX_PROJECTION_PATHS paths.
         for (i, (a, _)) in (&root).into_iter().enumerate() {
             for (b, _) in (&root).into_iter().skip(i.saturating_add(1)) {
-                if collides(a, b) {
+                if overlaps(a, b) {
                     return Err(invalid(b, "path collides with another path"));
                 }
             }

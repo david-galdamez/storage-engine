@@ -15,16 +15,48 @@ use crate::catalog::descriptor::{self, Descriptor};
 use crate::catalog::error::CatalogError;
 use crate::catalog::name::ModelName;
 use crate::catalog::schema::validate;
-use crate::document::{DocumentRef, Uuid};
+use crate::document::{DocumentRef, ObjectRef, Uuid};
 use crate::storage::btree::{BTree, BTreeEngine, BTreeScan, TreeStats, verify_file};
 use crate::storage::engine::{Direction, EngineCursor, StorageEngine};
 use crate::storage::pager::disk::{Pager, PagerOptions};
+use crate::storage::pager::error::PagerError;
 
 /// A database file: the engine and the root of the catalog tree.
 #[derive(Debug)]
 pub struct Database {
     engine: BTreeEngine,
     catalog: BTree,
+}
+
+/// The tree and schema of one model, handed out by [`Database::write_model`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ModelRef<'b> {
+    /// The model's tree.
+    pub(crate) tree: BTree,
+    /// The validation schema, borrowed from the descriptor buffer.
+    pub(crate) schema: Option<ObjectRef<'b>>,
+}
+
+/// Checks a document before it is written under `id`: it parses, its `_id` is
+/// `id`, and it matches `schema` when there is one (ADR 0011).
+///
+/// # Errors
+///
+/// [`CatalogError::Document`], [`CatalogError::IdMismatch`] or
+/// [`CatalogError::Validation`].
+pub(crate) fn check_document(
+    schema: Option<ObjectRef<'_>>,
+    id: Uuid,
+    doc: &[u8],
+) -> Result<(), CatalogError> {
+    let parsed = DocumentRef::parse(doc)?;
+    if parsed.id() != Some(id) {
+        return Err(CatalogError::IdMismatch);
+    }
+    if let Some(schema) = schema {
+        validate(schema, parsed.root())?;
+    }
+    Ok(())
 }
 
 /// Creates the catalog tree and records it in the file header, as one pager
@@ -193,24 +225,54 @@ impl Database {
         doc: &[u8],
         replace: bool,
     ) -> Result<(), CatalogError> {
-        let name = ModelName::parse(model)?;
-        let parsed = DocumentRef::parse(doc)?;
-        if parsed.id() != Some(id) {
-            return Err(CatalogError::IdMismatch);
-        }
-        let catalog = self.catalog;
-        self.engine.pager_mut().atomic(|p| {
-            let mut buf = Vec::new();
-            let descriptor = lookup(catalog, p, &name, &mut buf)?;
-            if let Some(schema) = descriptor.schema {
-                validate(schema, parsed.root())?;
-            }
-            let existed = BTree::open(p, descriptor.root)?.put(p, id.as_bytes(), doc)?;
+        self.write_model(model, |p, m| {
+            check_document(m.schema, id, doc)?;
+            let existed = m.tree.put(p, id.as_bytes(), doc)?;
             match (existed, replace) {
                 (true, false) => Err(CatalogError::DuplicateId),
                 (false, true) => Err(CatalogError::NotFound),
                 _ => Ok(()),
             }
+        })
+    }
+
+    /// Runs `f` on the pager and the tree of `model`, as one pager operation
+    /// (`Pager::atomic`). The catalog is read once, then `f` gets the model's
+    /// tree and borrowed schema ([`ModelRef`]). Any error from `f` aborts the
+    /// whole operation. Does not sync.
+    ///
+    /// This is the write hook of the query layer (ADR 0013): it lets a write
+    /// loop use [`BTree::range`] and the pager directly, which
+    /// [`Database::scan`] (`&self`) cannot.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
+    /// [`CatalogError::CorruptCatalog`] or a tree error (all converted into
+    /// `E`), a pager error, or whatever `f` returns.
+    pub(crate) fn write_model<R, E>(
+        &mut self,
+        model: &str,
+        f: impl FnOnce(&mut Pager, ModelRef<'_>) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        E: From<CatalogError> + From<PagerError>,
+    {
+        let name = ModelName::parse(model).map_err(E::from)?;
+        let catalog = self.catalog;
+        self.engine.pager_mut().atomic(|p| {
+            let mut buf = Vec::new();
+            let descriptor = lookup(catalog, p, &name, &mut buf).map_err(E::from)?;
+            let tree = BTree::open(p, descriptor.root)
+                .map_err(CatalogError::from)
+                .map_err(E::from)?;
+            f(
+                p,
+                ModelRef {
+                    tree,
+                    schema: descriptor.schema,
+                },
+            )
         })
     }
 

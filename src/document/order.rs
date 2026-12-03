@@ -101,6 +101,32 @@ pub fn same_value(lhs: Value<'_>, rhs: Value<'_>) -> bool {
     lhs.type_name() == rhs.type_name() && compare(lhs, rhs) == Ordering::Equal
 }
 
+/// Deep identity (ADR 0013).
+///
+/// The same type at every level, equal values, floats by bit pattern (`-0.0` differs from `0.0`, NaN equals the same NaN)
+/// and objects by key, ignoring insertion order. Stricter than [`same_value`].
+#[must_use]
+pub fn identical(lhs: Value<'_>, rhs: Value<'_>) -> bool {
+    match (lhs, rhs) {
+        (Value::Null, Value::Null) => true,
+        (Value::Int64(l), Value::Int64(r)) | (Value::Datetime(l), Value::Datetime(r)) => l == r,
+        (Value::Float64(l), Value::Float64(r)) => l.to_bits() == r.to_bits(),
+        (Value::String(l), Value::String(r)) => l == r,
+        (Value::Binary(l), Value::Binary(r)) => l == r,
+        (Value::Uuid(l), Value::Uuid(r)) => l.as_bytes() == r.as_bytes(),
+        (Value::Bool(l), Value::Bool(r)) => l == r,
+        (Value::Array(l), Value::Array(r)) => {
+            l.len() == r.len() && l.iter().zip(r.iter()).all(|(a, b)| identical(a, b))
+        }
+        (Value::Object(l), Value::Object(r)) => {
+            l.len() == r.len()
+                && l.iter()
+                    .all(|(k, v)| r.get(k).is_some_and(|w| identical(v, w)))
+        }
+        _ => false,
+    }
+}
+
 /// Float against float: `-0.0 == 0.0`, NaN equals NaN and is the smallest.
 fn cmp_f64(lhs: f64, rhs: f64) -> Ordering {
     match (lhs.is_nan(), rhs.is_nan()) {
@@ -179,11 +205,8 @@ pub(crate) fn u64_to_f64(v: u64) -> f64 {
 
 /// `i64` to `f64` with round-to-nearest-even, without `as`. Rounding is
 /// symmetric, so the magnitude is converted and the sign applied after.
-///
-/// Public for now: nothing in the library uses it before Phase 7 step 13
-/// (`$inc`), and an unused `pub(crate)` item fails clippy.
 #[must_use]
-pub fn i64_to_f64(i: i64) -> f64 {
+pub(crate) fn i64_to_f64(i: i64) -> f64 {
     let m = u64_to_f64(i.unsigned_abs());
     if i < 0 { -m } else { m }
 }

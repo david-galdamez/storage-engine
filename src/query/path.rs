@@ -40,6 +40,26 @@ impl<'a> FieldPath<'a> {
     }
 }
 
+/// True when one path is a segment-wise prefix of the other (or equal), so
+/// `a` overlaps `a.b` but not `ab`. Shared by projections and updates.
+pub(crate) fn overlaps(a: &str, b: &str) -> bool {
+    a.split('.').zip(b.split('.')).all(|(x, y)| x == y)
+}
+
+/// The keys from the root to the current field, as a linked list on the
+/// call stack (no allocation). Shared by projections and updates.
+pub(crate) struct Prefix<'t, 'd> {
+    pub(crate) parent: Option<&'t Self>,
+    pub(crate) key: &'d str,
+}
+
+impl Prefix<'_, '_> {
+    /// Consumes one segment per key, from the root; true if all are equal.
+    pub(crate) fn matches(&self, segs: &mut Split<'_, char>) -> bool {
+        self.parent.is_none_or(|p| p.matches(segs)) && segs.next() == Some(self.key)
+    }
+}
+
 /// Resolves `path` from `root` and calls `f(Some(value))` for each value
 /// reached and `f(None)` for each branch where the path is missing. Stops at
 /// the first `Break`.
@@ -110,5 +130,34 @@ mod tests {
         assert!(FieldPath::parse(&long).is_err());
         let ok = vec!["a"; MAX_PATH_SEGMENTS].join(".");
         assert!(FieldPath::parse(&ok).is_ok());
+    }
+
+    /// Brute-force reference: compare the segment vectors directly.
+    fn reference(a: &[&str], b: &[&str]) -> bool {
+        a.starts_with(b) || b.starts_with(a)
+    }
+
+    #[test]
+    fn overlaps_examples() {
+        assert!(overlaps("a", "a"));
+        assert!(overlaps("a", "a.b"));
+        assert!(overlaps("a.b", "a"));
+        assert!(!overlaps("a", "ab"));
+        assert!(!overlaps("a.b", "a.c"));
+        assert!(!overlaps("a-b", "a.b"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn overlaps_matches_reference_and_is_symmetric(
+            a in proptest::collection::vec("[ab]{1,2}", 1..5),
+            b in proptest::collection::vec("[ab]{1,2}", 1..5),
+        ) {
+            let (ja, jb) = (a.join("."), b.join("."));
+            let ra: Vec<&str> = a.iter().map(String::as_str).collect();
+            let rb: Vec<&str> = b.iter().map(String::as_str).collect();
+            proptest::prop_assert_eq!(overlaps(&ja, &jb), reference(&ra, &rb));
+            proptest::prop_assert_eq!(overlaps(&ja, &jb), overlaps(&jb, &ja));
+        }
     }
 }
