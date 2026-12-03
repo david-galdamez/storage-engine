@@ -1,4 +1,4 @@
-//! Query layer: filters, projections and field paths over borrowed documents.
+//! Query layer: filters, projections, updates and field paths over borrowed documents.
 //!
 //! See ADR 0012 (`docs/decisions/0012-query-language.md`). This layer sits
 //! above `catalog` and does not change the pager, the WAL, the node format,
@@ -10,6 +10,7 @@ pub mod filter;
 pub mod path;
 pub mod plan;
 pub mod projection;
+pub mod update;
 
 pub use error::QueryError;
 

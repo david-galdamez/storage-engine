@@ -9,7 +9,7 @@
 
 use std::str::Split;
 
-use super::path::FieldPath;
+use super::path::{FieldPath, overlaps};
 use super::{MAX_PROJECTION_PATHS, QueryError};
 use crate::document::{DocumentBuilder, ObjectRef, Value};
 
@@ -71,11 +71,6 @@ const fn flag(v: Value<'_>) -> Option<bool> {
     }
 }
 
-/// True when one path is a segment-wise prefix of the other (or equal).
-fn collides(a: &str, b: &str) -> bool {
-    a.split('.').zip(b.split('.')).all(|(x, y)| x == y)
-}
-
 impl<'p> Projection<'p> {
     /// Checks a projection document.
     ///
@@ -111,7 +106,7 @@ impl<'p> Projection<'p> {
         // O(n^2) over at most MAX_PROJECTION_PATHS paths.
         for (i, (a, _)) in (&root).into_iter().enumerate() {
             for (b, _) in (&root).into_iter().skip(i.saturating_add(1)) {
-                if collides(a, b) {
+                if overlaps(a, b) {
                     return Err(invalid(b, "path collides with another path"));
                 }
             }
