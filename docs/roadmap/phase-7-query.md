@@ -28,9 +28,8 @@ Related decisions:
 
 - [ADR 0012](../decisions/0012-query-language.md) (query language): filter
   language, value order, array and null rules, projections, planner, executor.
-- ADR 0013 (partial updates, `docs/decisions/0013-partial-updates.md`):
-  update operators, rebuild-on-write, atomicity, re-seek loop. Written at the
-  start of 7b.
+- [ADR 0013](../decisions/0013-partial-updates.md) (partial updates): update
+  operators, rebuild-on-write, atomicity, re-seek loop.
 - [Amendment 1 to ADR 0009](../decisions/0009-json-serde.md): extended JSON
   input (`$uuid`, `$date`, `$binary`, `$float`) as an opt-in mode, used by
   filters, projections, updates and the REPL `insert`/`replace`.
@@ -108,6 +107,25 @@ Section names were cited from memory. Check them against the book.
 11. `$type` accepts only the ten ADR 0008 names (no "number" alias).
 12. Update paths through arrays are rejected in Phase 7 (`InvalidUpdate`).
 13. API: free functions in `query::exec` taking `&Database` / `&mut Database`.
+
+## Decisions approved by the owner (2026-12-02)
+
+14. No-op detection is a deep identity check, the new `order::identical`.
+    Floats are compared by bit pattern (`-0.0` over `0.0` is written).
+    `same_value` is unchanged.
+15. `{"$set": {}}` (an empty operator object) is rejected.
+16. A `$inc` float result of +Infinity, -Infinity or NaN is stored as is.
+17. `$unset` through a scalar or a missing parent is a no-op. Through an array
+    it is `InvalidUpdate`, like every operator.
+18. After the `put_document` refactor, a missing model reports `ModelNotFound`
+    before document errors.
+19. A stored key that is not 16 bytes during a write scan is
+    `CatalogError::IdMismatch` (no new variant).
+20. REPL commands are `update-many`, `update-one` and `delete-many`.
+    `delete-many` requires an explicit filter (`{}` to delete all).
+21. Errors do not name the failing document's `_id`.
+22. Step 13 stays one step (apply and `identical`).
+23. The write functions live in `query::exec` (decision 13).
 
 ## Design constraints
 
@@ -273,15 +291,29 @@ update := { "$set"?: {path: value, ...}, "$unset"?: {path: any, ...}, "$inc"?: {
   `$unset` of a missing path is a no-op.
 - `$inc` needs a numeric or missing target (created with the increment).
   int64+int64 uses `checked_add` (`Overflow`). Any float gives float64 via
-  `i64_to_f64` (round once, hi/lo `mul_add` trick as `json::u64_to_f64`).
-- Apply: decode, rebuild, re-encode. `Update::apply(doc, out)` merges sorted
-  fields with update paths level by level into a new `DocumentBuilder`. Reports
-  `changed`; same type and same value counts as no change. Unchanged documents
-  are not written (owner decision 8).
+  `i64_to_f64`. int+float rounds twice: once in the conversion (exact for
+  |i| <= 2^53) and once in the addition. A float result of Infinity or NaN is
+  stored as is (owner decision 16).
+- Apply: decode, rebuild, re-encode. `Update::apply(doc, out)` classifies each
+  field against every path (none, whole, partial; O(fields × paths)), as
+  projections do, and writes into a new `DocumentBuilder`. The builder sorts
+  entries on `end`. Reports
+  `changed`. No change means a deep identity check, `order::identical`: same
+  type at every level, floats compared by bits, objects ignoring insertion
+  order. `same_value` checks the type only at the top level, so it would lose
+  `{"b":1}` to `{"b":1.0}`. Unchanged documents are not written (owner
+  decisions 8 and 14).
 - New bytes go through the same checks as `put_document`: parse,
   `doc.id() == Some(id)`, schema `validate` (ADR 0011). Failure aborts.
 - Atomicity: `update_many`, `update_one`, `delete_many` are each one
   `Pager::atomic`, all or nothing (owner decision 7).
+- `atomic` rolls back only if the error is propagated, so the write loop never
+  swallows an error. A commit with an empty dirty map writes no record (ADR 0006
+  amendment 1), so a no-op update writes nothing at WAL level.
+- `projection::collides` and `projection::Prefix` move to `path.rs` as
+  `pub(crate)` (`overlaps` in step 12, `Prefix` in step 13), shared by
+  projections and updates.
+- 7b adds no error variants. All of them exist in `src/query/error.rs`.
 
 ### Execution
 
@@ -312,10 +344,14 @@ enum Plan {
   (`next_entry(None)`), so no overflow pages.
 - 7a uses only public `Database::find` and `Database::scan`. No catalog change
   in 7a.
+- 7b cannot do the same: `Database::scan` takes `&self`, so a write loop cannot
+  use it. 7b uses `BTree::range` and `overflow::read_value` on the pager that
+  `write_model` hands out.
 - 7b write loop, inside one `atomic`: open cursor from `Excluded(last_id)` (or
   the plan's lower bound first); scan to a match; copy its 16-byte key to a stack
   array and bytes into a reused buffer; drop the cursor; write or delete; reopen
-  after that key. Cost O(matches × log n) extra descents. No id list. `_id`
+  after that key. The loop breaks out of the cursor carrying only the `Uuid`,
+  never a `DocumentRef`. Cost O(matches × log n) extra descents. No id list. `_id`
   never changes, so no Halloween problem on the primary tree (Phase 8 index
   scans must handle it).
 
@@ -391,7 +427,7 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
   pub const fn bracket(v: &Value<'_>) -> u8
   pub fn same_value(a: Value<'_>, b: Value<'_>) -> bool  // same type tag and compare == Equal
   pub(crate) fn cmp_i64_f64(i: i64, f: f64) -> Ordering
-  pub(crate) fn i64_to_f64(i: i64) -> f64  // round to nearest even, hi/lo mul_add
+  pub fn i64_to_f64(i: i64) -> f64  // round to nearest even, hi/lo mul_add; becomes pub(crate) in step 13
   ```
 
   `json::u64_to_f64` moves here as `pub(crate)`.
@@ -568,32 +604,206 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
 
 | # | Step | Goal | Reading | Status |
 |---|---|---|---|---|
-| 11 | ADR and roadmap | ADR 0013 (proposed), 7b section of this file | Ch. 5 Log Semantics | Planned |
+| 11 | ADR and roadmap | ADR 0013 (proposed), 7b section of this file | Ch. 5 Log Semantics | Done |
 | 12 | Update check | `query/update.rs`: `Update::new` | — | Planned |
-| 13 | Update apply | `Update::apply` (rebuild) | Ch. 3 Binary Encoding | Planned |
+| 13 | Update apply | `Update::apply` (rebuild), `order::identical` | Ch. 3 Binary Encoding | Planned |
 | 14 | Write hook and delete-many | `Database::write_model`, `check_document`, `delete_many` | Ch. 4 Propagating Splits and Merges; Ch. 5 Buffer Management | Planned |
 | 15 | Update many and one | `update_many`, `update_one` | Ch. 5 Recovery | Planned |
 | 16 | Crash test | `tests/query_crash.rs` | Ch. 5 Recovery; ARIES | Planned |
-| 17 | REPL | `update`, `update-one`, `delete-many` | — | Planned |
+| 17 | REPL | `update-many`, `update-one`, `delete-many` | — | Planned |
 | 18 | Docs | ADR 0013 accepted, README, AGENTS.md section 9 | — | Planned |
 
-Summary of steps 12 to 18. Details are expanded in step 11 when 7b starts.
+### Step 11: ADR and roadmap
 
-- Step 12, `Update::new` rules as listed under Partial updates.
-- Step 13: `pub struct Applied { pub changed: bool, pub len: usize }`,
-  `apply(&self, doc, out) -> Result<Applied, QueryError>`.
-- Step 14: `pub(crate) struct ModelRef<'b> { pub tree: BTree, pub schema: Option<ObjectRef<'b>> }`,
-  `pub(crate) fn write_model<R, E>(&mut self, model: &str, f: impl FnOnce(&mut Pager, ModelRef<'_>) -> Result<R, E>) -> Result<R, E> where E: From<CatalogError> + From<PagerError>`,
-  `pub(crate) fn check_document(schema, id, doc) -> Result<(), CatalogError>`,
-  `put_document` refactored onto it, and
-  `delete_many(db: &mut Database, model, filter) -> Result<u64, QueryError>`.
-- Step 15: `pub struct UpdateResult { pub matched: u64, pub modified: u64 }`,
-  `update_many`, `update_one` (first match in `_id` order).
-- Step 16: crash test that cuts the WAL at each record end, at end plus 1, and
-  mid-record.
-- Step 17: REPL `update` (prints `matched=N modified=M`), `update-one`,
-  `delete-many` (prints `deleted=N`), plus a SIGKILL test.
-- Step 18: docs close Phase 7.
+- Files: ADR 0013 (proposed); this file (7b section, corrections to the 7b
+  constraints); README row 7.
+- Commit: `docs: add ADR 0013 and phase 7b roadmap`
+
+### Step 12: Update check
+
+- `src/query/update.rs` (new):
+
+  ```rust
+  #[derive(Debug, Clone, Copy)]
+  pub struct Update<'u> { set: Option<ObjectRef<'u>>, unset: Option<ObjectRef<'u>>, inc: Option<ObjectRef<'u>> }
+  pub fn new(root: ObjectRef<'u>) -> Result<Self, QueryError>
+  ```
+
+  `new` applies every rule of ADR 0013 "Checks in Update::new". The error path
+  is `$op.path`, or `""` or the operator key for root-level and operator-level
+  errors.
+- `src/query/path.rs`: move `projection::collides` here as
+  `pub(crate) fn overlaps(a: &str, b: &str) -> bool` (segment-wise prefix or
+  equal). `projection.rs` uses it. No behavior change.
+- `src/query/mod.rs`: `pub mod update;`
+- Errors added: none (they exist in `src/query/error.rs`).
+- Tests `tests/query_update_check.rs`:
+  - one case per rejection: `{}`; `{"a":1}` and `{"$set":{"a":1},"b":1}`;
+    `$push`, `$rename`; `{"$set":1}` and `{"$set":{}}`; bad paths `""`, `a..b`,
+    `a.`, `a.$`, `a.$[]`, 101 segments; `_id` and `_id.x` under each operator
+    gives `ImmutableId`; `$inc` with string, null, bool, datetime; conflicts
+    `a`/`a.b` across operators and `$set.a`/`$unset.a`; 257 paths;
+  - accepted: `a` with `ab`, `a.b` with `a.c`, `a-b` with `a.b`, exactly 256
+    paths, all three operators together, `$set` with a `$date` value;
+  - error path text;
+  - proptest: `Update::new` never panics on random `doc_model` objects;
+    `overlaps` agrees with a brute-force segment compare and is symmetric;
+  - `tests/query_projection.rs` stays green.
+- Commit: `feat(query): add update operator check`
+
+### Step 13: Update apply
+
+- `src/query/update.rs`:
+
+  ```rust
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct Applied { pub changed: bool, pub len: usize }
+  pub fn apply(&self, doc: ObjectRef<'_>, out: &mut Vec<u8>) -> Result<Applied, QueryError>  // clears out
+  ```
+
+  The walk classifies each field against every path (none, whole, partial) as
+  in `projection.rs`. Parents to create are emitted once per distinct missing
+  key (O(paths²) dedup per level). Recursion is bounded by `MAX_DEPTH`.
+- `src/query/path.rs`: move the stack `Prefix` from `projection.rs` here as
+  `pub(crate)`, shared by projection and update.
+- `src/document/order.rs`: add
+  `pub fn identical(a: Value<'_>, b: Value<'_>) -> bool` (deep: same type at
+  every level, floats by `to_bits`, objects ignoring insertion order). Make
+  `i64_to_f64` `pub(crate)` and remove its "Public for now" note.
+- Errors added: none.
+- Tests `tests/query_update.rs`, table driven (about 50 rows: doc JSON, update
+  JSON, expected JSON or error, `changed`):
+  - `$set`: new, existing, nested, created parents, object to scalar and back,
+    through scalar or null gives `TypeMismatch`, through array gives
+    `InvalidUpdate`, whole array target; `{"x.a":1,"x.b":2}` on a missing `x`
+    creates `x` once;
+  - `$unset`: existing, missing, nested, through scalar is a no-op, through
+    array gives `InvalidUpdate`, parent left `{}`;
+  - `$inc`: int+int; `i64::MAX+1` and `i64::MIN+-1` give `Overflow`; int+float;
+    float+int; missing target; string, array or null target gives
+    `TypeMismatch`; `$inc 0` gives changed=false; `$inc 0.0` on an int gives
+    changed=true;
+  - `changed`: `$set 1` over `1` false; over `1.0` true; `{"b":1.0}` over
+    `{"b":1}` true; same object in another insertion order false;
+  - `TooLarge`, `TooDeep`;
+  - proptests: output parses and keeps `_id`; `$set p v` then `get_path(p)` is
+    identical to `v` (object-only docs); fields off the path are identical;
+    `$set` and `$unset` are idempotent; `changed=false` implies an identical
+    root; `$inc` int+int agrees with `checked_add`; `identical` is reflexive
+    and symmetric and implies `same_value` and `compare == Equal`
+    (`tests/document_order.rs`).
+- Commit: `feat(query): apply updates by rebuilding the document`
+
+### Step 14: Write hook and delete-many
+
+- `src/catalog/database.rs`:
+
+  ```rust
+  #[derive(Debug, Clone, Copy)]
+  pub(crate) struct ModelRef<'b> { pub(crate) tree: BTree, pub(crate) schema: Option<ObjectRef<'b>> }
+  pub(crate) fn write_model<R, E>(&mut self, model: &str, f: impl FnOnce(&mut Pager, ModelRef<'_>) -> Result<R, E>) -> Result<R, E>
+      where E: From<CatalogError> + From<PagerError>
+  pub(crate) fn check_document(schema: Option<ObjectRef<'_>>, id: Uuid, doc: &[u8]) -> Result<(), CatalogError>
+  ```
+
+  `write_model` parses the name, then runs `atomic { lookup; BTree::open; f }`.
+  A `BTreeError` goes through `CatalogError::from`. `put_document` is
+  rewritten onto both.
+- `src/query/exec.rs`: a private forward write loop
+  `write_scan(p, model, plan, filter, keys_only, w)`. `w` is a small private
+  trait or struct with `on_match(Option<DocumentRef>)` and
+  `write(&mut Pager, ModelRef, Uuid)`. The update needs `out` in both phases,
+  and two closures cannot both capture it. Also
+  `pub fn delete_many(db: &mut Database, model: &str, filter: &Filter<'_>) -> Result<u64, QueryError>`.
+  Reuse `key_bound`. A key that is not 16 bytes gives `CatalogError::IdMismatch`.
+  Break out of the cursor loop carrying only the `Uuid`, never a `DocumentRef`
+  (NLL problem case 3).
+- Errors added: none.
+- Tests `tests/query_delete.rs` (512-byte pages):
+  - proptest against a `BTreeMap` model plus `matches`, for `IdLookup`,
+    `IdRange`, scan and `{}`, with `db.verify()` after;
+  - delete every other document of 300, including overflow-sized ones: exactly
+    the expected keys are left;
+  - `{}` deletes all and `verify` passes;
+  - all or nothing: a corrupt value put through `engine_mut` gives a `Document`
+    error, with count, page count and WAL end unchanged;
+  - one WAL record per call (`LogReader`), zero when nothing matched;
+  - `ModelNotFound`;
+  - `tests/catalog_documents.rs` stays green.
+- Commit: `feat(query): add catalog write hook and delete_many`
+
+### Step 15: Update many and one
+
+- `src/query/exec.rs`:
+
+  ```rust
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+  pub struct UpdateResult { pub matched: u64, pub modified: u64 }
+  pub fn update_many(db: &mut Database, model: &str, filter: &Filter<'_>, update: &Update<'_>) -> Result<UpdateResult, QueryError>
+  pub fn update_one(/* same signature */) -> Result<UpdateResult, QueryError>
+  ```
+
+  `on_match` applies into the reused `out` while the cursor is alive. An
+  unchanged document counts as matched and the scan goes on. A changed one asks
+  for a write. `write` is `check_document` then `tree.put`; `put` returning
+  `false` gives `NotFound` and aborts.
+- Errors added: none.
+- Tests `tests/query_update_many.rs` (512-byte pages):
+  - proptest against a model;
+  - visited exactly once: 400 docs, `$inc {n:1}` plus `$set {pad: <300-byte
+    string>}` forcing splits and overflow; every `n` is old+1, matched ==
+    modified == 400, `verify` passes;
+  - a filter on the incremented field (`{n:{$lt:10}}` with `$inc n`) updates
+    each document once;
+  - a no-op gives modified=0 and the WAL end is unchanged;
+  - mixed: matched > modified;
+  - all or nothing on a schema violation at the 10th match, a late `Overflow`
+    and `TooLarge` (all docs, page count and WAL end unchanged);
+  - `update_one` takes the smallest matching `_id`; a no-op gives 1/0; no match
+    gives 0/0;
+  - `IdLookup` on a missing id gives 0/0.
+- Commit: `feat(query): add update_many and update_one`
+
+### Step 16: Crash test
+
+- `tests/query_crash.rs`, same pattern as `tests/catalog_crash.rs`: 512-byte
+  pages, checkpoint threshold `u64::MAX`, base file after bootstrap.
+- Logged ops: create model; insert 30 docs; `update_many` (`$set` pad causing
+  splits and overflow, plus `$inc`); `delete_many` (merges); `update_one`.
+- Expected state after each record is a snapshot of the `scan` lines. For each
+  record k, cut the WAL at Ek, Ek+1 and mid-record k+1, restore with the base
+  file, open and check: state equals snapshot k (all or none of a
+  multi-document op), `db.verify()` passes, and each multi-document op is
+  exactly one record.
+- Commit: `test(query): add crash test for multi-document writes`
+
+### Step 17: REPL
+
+- `src/cmd/commands.rs`: `UpdateMany { model, filter, update }`,
+  `UpdateOne { model, filter, update }`, `DeleteMany { model, filter }`.
+  Commands: `update-many <model> <filter> <update>`,
+  `update-one <model> <filter> <update>`, `delete-many <model> <filter>`. The
+  filter is required, so `{}` must be typed to delete all.
+- `src/cmd/repl.rs`: raw path with `raw_args` and `split_json` (exactly two JSON
+  objects for updates, one for delete). Output is `matched=N modified=M` and
+  `deleted=N`. Parse with `query::parse_json` and `Update::new`.
+  `ReplError::Query` already exists.
+- Tests: unit tests in `repl.rs` (JSON with spaces, `$date` value, invalid
+  update message, wrong argument count, missing filter on `delete-many`,
+  `delete-many` with `{}`); `tests/repl.rs`: SIGKILL after `update-many` printed
+  its result, then after restart `query` shows the update.
+- Commit: `feat(repl): add update-many, update-one and delete-many`
+
+### Step 18: Docs
+
+- ADR 0013 accepted. Notes pointing to ADR 0013 in ADR 0008 (partial updates
+  rewrite the whole document) and ADR 0011 (validation also runs on updates).
+- This file: statuses and known limits.
+- README: status line, the "partial updates are not supported yet" line, an
+  Updates section, REPL commands, row 7 done.
+- AGENTS.md section 9, "Query language" row extended with "`$set`/`$unset`/`$inc`
+  rebuild-on-write, one atomic per multi-document write (ADR 0013)".
+- Commit: `docs: close phase 7 query engine in roadmap, README and ADRs`
 
 ## Known limits and follow-ups (expected)
 
@@ -610,6 +820,9 @@ Summary of steps 12 to 18. Details are expanded in step 11 when 7b starts.
   corner cases).
 - `$`-prefixed document keys cannot be queried.
 - No array update operators, no positional paths, no upsert.
+- One failing document aborts the whole `update_many` or `delete_many` (all or
+  nothing).
+- Only `$set`, `$unset` and `$inc`.
 - Clause limit: a field with a literal counts 1, each operator counts 1, each
   filter inside `$and`/`$or`/`$nor` counts 1, and the logical key counts 0.
 - Several operators on one field are ANDed per operator, not per array

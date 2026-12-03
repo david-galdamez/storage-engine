@@ -162,7 +162,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 4     | Buffer pool / page cache                                                  | Done        |
 | 5     | Binary document format with in-place field access, UUID `_id`             | Done        |
 | 6     | Databases, models (collections), catalog and per-model validation         | Done        |
-| 7     | [Query engine: JSON filters and projections](docs/roadmap/phase-7-query.md) | 7a done (read path), 7b planned |
+| 7     | [Query engine: JSON filters and projections](docs/roadmap/phase-7-query.md) | 7a done (read path), 7b in progress |
 | 8     | Secondary indexes: single-field, compound, unique                         | Planned     |
 | 9     | ACID transactions (concurrency control: MVCC vs. locking, to be decided)  | Planned     |
 | 10    | Aggregation pipeline                                                      | Planned     |
