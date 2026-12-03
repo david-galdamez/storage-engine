@@ -1,5 +1,8 @@
 # Phase 7: Query engine (filters, projections, partial updates)
 
+Status: done. Phase 7a (read path) and Phase 7b (write path) are closed on
+their branches; ADR 0012 and ADR 0013 are accepted.
+
 Goal: query a model with MongoDB-style JSON filters, shape the results with
 projections, and change documents with partial updates instead of full
 replaces. A filter, a projection and an update are each JSON text. They are
@@ -611,7 +614,7 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
 | 15 | Update many and one | `update_many`, `update_one` | Ch. 5 Recovery | Done |
 | 16 | Crash test | `tests/query_crash.rs` | Ch. 5 Recovery; ARIES | Done |
 | 17 | REPL | `update-many`, `update-one`, `delete-many` | — | Done |
-| 18 | Docs | ADR 0013 accepted, README, AGENTS.md section 9 | — | Planned |
+| 18 | Docs | ADR 0013 accepted, README, AGENTS.md section 9 | — | Done |
 
 ### Step 11: ADR and roadmap
 
@@ -837,11 +840,17 @@ Filter nesting is bounded by `MAX_DEPTH`, which bounds evaluator recursion.
 - An update or delete of many documents is one WAL record: memory is about the
   pages changed; more than about 4 GiB fails (`RecordTooLarge`), as with drop.
 - Each matched write costs one re-descent.
+- Each changed document is rebuilt and rewritten whole, with no in-place
+  update (ADR 0013).
+- Phase 8 index scans over a field that an update changes must not visit a
+  document twice (the Halloween problem). The primary `_id` scan is safe
+  (ADR 0013, option 6).
 - Object equality ignores key order (differs from MongoDB).
 - NaN is the smallest number in range comparisons (differs from MongoDB in
   corner cases).
 - `$`-prefixed document keys cannot be queried.
-- No array update operators, no positional paths, no upsert.
+- No array update operators, no positional paths, no upsert. Update paths
+  cannot go through arrays (`InvalidUpdate`).
 - One failing document aborts the whole `update_many` or `delete_many` (all or
   nothing).
 - Only `$set`, `$unset` and `$inc`.

@@ -1,6 +1,6 @@
 # 0013. Partial updates
 
-- Status: proposed
+- Status: accepted (Phase 7, step 18, 2026-12-03)
 - Date: 2026-12-02
 
 ## Context
