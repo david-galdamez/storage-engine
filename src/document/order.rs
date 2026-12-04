@@ -141,7 +141,7 @@ fn cmp_f64(lhs: f64, rhs: f64) -> Ordering {
 ///
 /// Bit decomposition: `|t| = mantissa * 2^(exp - 1075)`. In range the shift is
 /// at most 10, so the magnitude fits in `u64`.
-fn integral_f64_to_i64(t: f64) -> Option<i64> {
+pub(crate) fn integral_f64_to_i64(t: f64) -> Option<i64> {
     let bits = t.to_bits();
     let exp = i32::try_from((bits >> 52) & 0x7ff).ok()?;
     if exp == 0 {
