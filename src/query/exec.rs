@@ -13,8 +13,10 @@ use super::plan::{Plan, plan};
 use super::projection::Projection;
 use super::update::Update;
 use crate::catalog::database::{ModelRef, check_document};
+use crate::catalog::indexing::maintain;
 use crate::catalog::{CatalogError, Database};
 use crate::document::{DocumentRef, Uuid};
+use crate::index::spec::IndexRef;
 use crate::storage::btree::overflow::read_value;
 use crate::storage::engine::{Direction, EngineCursor};
 use crate::storage::pager::disk::Pager;
@@ -165,9 +167,19 @@ trait Writer {
     /// document must be written and whether the scan goes on.
     fn on_match(&mut self, doc: Option<DocumentRef<'_>>) -> Result<Action, QueryError>;
 
-    /// Writes the document `id`, after the cursor has been dropped.
-    fn write(&mut self, pager: &mut Pager, model: ModelRef<'_>, id: Uuid)
-    -> Result<(), QueryError>;
+    /// Writes the document `id`, after the cursor has been dropped. `old` is
+    /// the stored document (the bytes `on_match` saw) and `indexes` are the
+    /// indexes of the model, which the writer keeps in step in the same
+    /// atomic operation. When the model has no index, a keys-only scan leaves
+    /// `old` empty.
+    fn write(
+        &mut self,
+        pager: &mut Pager,
+        model: ModelRef<'_>,
+        indexes: &[IndexRef<'_>],
+        id: Uuid,
+        old: &[u8],
+    ) -> Result<(), QueryError>;
 }
 
 /// Scans `model` forward over the keys of `plan`, and for each match asked for
@@ -178,7 +190,11 @@ trait Writer {
 /// a `DocumentRef`), drops the cursor, writes, and reopens it from
 /// `Excluded(id)`. That costs one extra descent per write (ADR 0013). `_id`
 /// never changes, so a document is visited once. `keys_only` skips the value
-/// read, and `w.on_match` gets `None`.
+/// read, and `w.on_match` gets `None`; it is ignored for a model with indexes,
+/// because index maintenance needs the old document to build its keys.
+///
+/// When the write is made, `buf` still holds the old document bytes, so they
+/// are handed to `w.write` without a second read.
 fn write_scan(
     pager: &mut Pager,
     model: ModelRef<'_>,
@@ -189,6 +205,8 @@ fn write_scan(
 ) -> Result<(), QueryError> {
     // Allowed owned buffer (ADR 0012): the reused value buffer.
     let mut buf = Vec::new();
+    let indexes = model.index_list();
+    let keys_only = keys_only && indexes.is_empty();
 
     let (lower, upper) = match plan {
         Plan::IdLookup(id) => {
@@ -197,7 +215,7 @@ fn write_scan(
                 if filter.matches(doc.root())
                     && matches!(w.on_match(Some(doc))?, Action::Write | Action::WriteAndStop)
                 {
-                    w.write(pager, model, id)?;
+                    w.write(pager, model, &indexes, id, &buf)?;
                 }
             }
             return Ok(());
@@ -245,7 +263,7 @@ fn write_scan(
         let Some((id, stop)) = found else {
             return Ok(());
         };
-        w.write(pager, model, id)?;
+        w.write(pager, model, &indexes, id, &buf)?;
         if stop {
             return Ok(());
         }
@@ -258,8 +276,11 @@ fn write_scan(
 /// It is one pager operation, all or nothing: an error aborts the whole call,
 /// so no document is deleted. Does not sync.
 ///
-/// With an empty filter the scan reads keys only, so no overflow page is read
-/// to find what to delete.
+/// With an empty filter and a model without indexes the scan reads keys only,
+/// so no overflow page is read to find what to delete. A model with indexes
+/// reads every document, because the index keys are built from it. Each
+/// deletion also removes the index entries of the document, in the same
+/// operation (ADR 0014, decision 6).
 ///
 /// # Errors
 /// `Catalog` (for example `ModelNotFound`, or `IdMismatch` for a key that is
@@ -277,10 +298,15 @@ pub fn delete_many(db: &mut Database, model: &str, filter: &Filter<'_>) -> Resul
             &mut self,
             pager: &mut Pager,
             model: ModelRef<'_>,
+            indexes: &[IndexRef<'_>],
             id: Uuid,
+            old: &[u8],
         ) -> Result<(), QueryError> {
             if !model.tree.delete(pager, id.as_bytes())? {
                 return Err(CatalogError::NotFound.into());
+            }
+            if !indexes.is_empty() {
+                maintain(pager, indexes, id.as_bytes(), Some(old), None)?;
             }
             self.deleted = self.deleted.saturating_add(1);
             Ok(())
@@ -332,11 +358,16 @@ impl Writer for UpdateWriter<'_, '_> {
         &mut self,
         pager: &mut Pager,
         model: ModelRef<'_>,
+        indexes: &[IndexRef<'_>],
         id: Uuid,
+        old: &[u8],
     ) -> Result<(), QueryError> {
         check_document(model.schema, id, &self.out)?;
         if !model.tree.put(pager, id.as_bytes(), &self.out)? {
             return Err(CatalogError::NotFound.into());
+        }
+        if !indexes.is_empty() {
+            maintain(pager, indexes, id.as_bytes(), Some(old), Some(&self.out))?;
         }
         self.result.modified = self.result.modified.saturating_add(1);
         Ok(())
@@ -350,6 +381,9 @@ fn run_update(
     update: &Update<'_>,
     one: bool,
 ) -> Result<UpdateResult, QueryError> {
+    // The plan is still the `_id` plan or a scan. The Halloween rule of ADR
+    // 0014 (decision 9) only matters once an update can scan an index it is
+    // changing (Phase 8, steps 8 and 9).
     let plan = plan(filter);
     db.write_model(model, |pager, m| {
         let mut w = UpdateWriter {
@@ -368,11 +402,15 @@ fn run_update(
 /// One pager operation, all or nothing: any error aborts the whole call and
 /// the model is left as it was. A document the update does not change counts
 /// as matched and is not written; if no document changes, nothing is logged.
-/// Each rebuilt document is checked like an insert (`_id`, schema). Does not
-/// sync.
+/// Each rebuilt document is checked like an insert (`_id`, schema), and its
+/// index entries are moved in the same operation (ADR 0014, decision 6). A
+/// unique index is checked after each document (decision 11), so an update
+/// that would need a temporary duplicate (swapping two unique values) fails
+/// with `DuplicateKey`, and the whole call is aborted. Does not sync.
 ///
 /// # Errors
-/// `Catalog` (`ModelNotFound`, `Validation`, `IdMismatch`...), `Engine`,
+/// `Catalog` (`ModelNotFound`, `Validation`, `IdMismatch`, `DuplicateKey`...),
+/// `Engine`,
 /// `Document` (a corrupt or too large document), `TypeMismatch`, `Overflow`
 /// or `InvalidUpdate` from applying the update, or `Pager`.
 pub fn update_many(

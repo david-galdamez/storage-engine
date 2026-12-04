@@ -2,9 +2,9 @@
 //! (ADR 0014, decisions 4, 7 and 12).
 //!
 //! `create_index` fills an index ([`backfill`]) and `insert`, `replace` and
-//! `delete` keep it in step ([`maintain`]). The query write paths
-//! (`update_many`, `delete_many`) do not call [`maintain`] until Phase 8,
-//! step 6, so [`verify_indexes`] reports the mismatch they leave.
+//! `delete` keep it in step ([`maintain`]), and so do the query write paths
+//! (`update_many`, `update_one`, `delete_many`). [`verify_indexes`] checks
+//! that they all did.
 
 use std::ops::Bound;
 

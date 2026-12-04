@@ -2,8 +2,8 @@
 //! 5; ADR 0014, decision 6). Page size is 512 bytes, so small data splits
 //! trees.
 //!
-//! `update_many` and `delete_many` do not maintain indexes until step 6, so
-//! they are not used here.
+//! The query write paths (`update_many`, `delete_many`) are covered in
+//! `query_index_maintenance.rs`.
 
 #[path = "support/db.rs"]
 mod db;

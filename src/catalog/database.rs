@@ -234,10 +234,8 @@ impl Database {
     /// The backfill re-seeks the model tree once per document (ADR 0013).
     ///
     /// Later [`Database::insert`], [`Database::replace`] and
-    /// [`Database::delete`] keep the index in step. The query write paths
-    /// (`update_many`, `delete_many`) do not yet (Phase 8, step 6): a document
-    /// they write is missing from, or left behind in, the index, and
-    /// [`Database::verify`] reports it.
+    /// [`Database::delete`] keep the index in step, and so do the query write
+    /// paths (`update_many`, `update_one`, `delete_many`).
     ///
     /// # Errors
     ///
