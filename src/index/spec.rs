@@ -60,6 +60,12 @@ impl<'b> IndexRef<'b> {
         self.root
     }
 
+    /// The stored array of indexed paths, as parsed from the descriptor.
+    #[must_use]
+    pub const fn fields_array(&self) -> ArrayRef<'b> {
+        self.fields
+    }
+
     /// The indexed paths, in key order. Non-string elements are skipped.
     pub fn fields(&self) -> impl Iterator<Item = &'b str> {
         self.fields.iter().filter_map(|v| match v {

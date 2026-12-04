@@ -154,7 +154,7 @@ impl Database {
             }
             let tree = BTree::create(p)?;
             buf.clear();
-            descriptor::encode(tree.root(), schema_json, &mut buf)?;
+            descriptor::encode(tree.root(), schema_json, &[], &mut buf)?;
             catalog.put(p, name.as_bytes(), &buf)?;
             Ok(())
         })
