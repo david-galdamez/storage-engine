@@ -1,9 +1,9 @@
 //! Tests for creating, dropping and verifying indexes (Phase 8, step 4;
 //! ADR 0014). Page size is 512 bytes, so small data splits trees.
 //!
-//! Indexes are kept in step with their model only by the `create_index`
-//! backfill until step 5 (maintenance on insert, replace and delete). These
-//! tests insert every document before creating the index.
+//! These tests insert every document before creating the index, so the
+//! backfill is what fills it. Maintenance on insert, replace and delete is in
+//! `catalog_index_maintenance.rs`.
 
 #[path = "support/db.rs"]
 mod db;

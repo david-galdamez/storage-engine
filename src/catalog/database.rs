@@ -13,10 +13,10 @@ use std::path::Path;
 
 use crate::catalog::descriptor::{self, Descriptor, IndexFields, IndexInput};
 use crate::catalog::error::CatalogError;
-use crate::catalog::indexing::{backfill, verify_indexes};
+use crate::catalog::indexing::{backfill, maintain, verify_indexes};
 use crate::catalog::name::ModelName;
 use crate::catalog::schema::validate;
-use crate::document::{DocumentRef, ObjectRef, Uuid};
+use crate::document::{ArrayRef, DocumentRef, ObjectRef, Uuid};
 use crate::index::spec::{IndexRef, MAX_INDEXES, validate_spec};
 use crate::storage::btree::{BTree, BTreeEngine, BTreeScan, TreeStats, verify_file};
 use crate::storage::engine::{Direction, EngineCursor, StorageEngine};
@@ -37,6 +37,23 @@ pub(crate) struct ModelRef<'b> {
     pub(crate) tree: BTree,
     /// The validation schema, borrowed from the descriptor buffer.
     pub(crate) schema: Option<ObjectRef<'b>>,
+    /// The stored index array, borrowed from the descriptor buffer. Use
+    /// [`ModelRef::index_list`] to read it.
+    pub(crate) indexes: Option<ArrayRef<'b>>,
+}
+
+impl<'b> ModelRef<'b> {
+    /// The indexes of the model, in creation order: at most [`MAX_INDEXES`]
+    /// small views. An empty `Vec` does not allocate.
+    pub(crate) fn index_list(&self) -> Vec<IndexRef<'b>> {
+        Descriptor {
+            root: self.tree.root(),
+            schema: self.schema,
+            indexes: self.indexes,
+        }
+        .indexes()
+        .collect()
+    }
 }
 
 /// Checks a document before it is written under `id`: it parses, its `_id` is
@@ -216,9 +233,11 @@ impl Database {
     /// Each document gets one entry `enc(fields) ++ _id` with an empty value.
     /// The backfill re-seeks the model tree once per document (ADR 0013).
     ///
-    /// Indexes are kept in step with later writes only from Phase 8, step 5.
-    /// Until then a document written after this call is missing from the
-    /// index, and [`Database::verify`] reports it.
+    /// Later [`Database::insert`], [`Database::replace`] and
+    /// [`Database::delete`] keep the index in step. The query write paths
+    /// (`update_many`, `delete_many`) do not yet (Phase 8, step 6): a document
+    /// they write is missing from, or left behind in, the index, and
+    /// [`Database::verify`] reports it.
     ///
     /// # Errors
     ///
@@ -315,7 +334,8 @@ impl Database {
     ///
     /// [`CatalogError::DuplicateId`] if `id` exists (the operation aborts, so
     /// the old value is kept), plus the errors of [`Database::replace`] other
-    /// than `NotFound`.
+    /// than `NotFound`. Every index of the model is updated in the same
+    /// operation; see [`Database::replace`] for the index errors.
     pub fn insert(&mut self, model: &str, id: Uuid, doc: &[u8]) -> Result<(), CatalogError> {
         self.put_document(model, id, doc, false)
     }
@@ -329,15 +349,20 @@ impl Database {
     /// [`CatalogError::Document`] if `doc` is not a valid document,
     /// [`CatalogError::IdMismatch`] if its `_id` is not `id`,
     /// [`CatalogError::Validation`] against the model schema,
-    /// [`CatalogError::NotFound`] if `id` does not exist, or a pager or tree
-    /// error. Any error aborts the operation.
+    /// [`CatalogError::NotFound`] if `id` does not exist,
+    /// [`CatalogError::DuplicateKey`] (unique index),
+    /// [`CatalogError::IndexedArray`], [`CatalogError::IndexKeyTooLarge`], or
+    /// a pager or tree error. Any error aborts the operation, indexes
+    /// included. An index whose key does not change is not written.
     pub fn replace(&mut self, model: &str, id: Uuid, doc: &[u8]) -> Result<(), CatalogError> {
         self.put_document(model, id, doc, true)
     }
 
-    /// Shared by insert and replace: parse, check `_id`, validate, then `put`.
-    /// The `put` tells whether the key existed. If that disagrees with
-    /// `replace`, the error aborts the operation and undoes the write.
+    /// Shared by insert and replace: parse, check `_id`, validate, then `put`
+    /// and update the indexes (ADR 0014, decision 6). The `put` tells whether
+    /// the key existed. If that disagrees with `replace`, the error aborts the
+    /// operation and undoes the write. The old document is read only when the
+    /// model has indexes and this is a replace.
     fn put_document(
         &mut self,
         model: &str,
@@ -347,12 +372,30 @@ impl Database {
     ) -> Result<(), CatalogError> {
         self.write_model(model, |p, m| {
             check_document(m.schema, id, doc)?;
+            let indexes = m.index_list();
+            let mut old = Vec::new();
+            let has_old = if replace && !indexes.is_empty() {
+                let found = m.tree.get(p, id.as_bytes(), &mut old)?;
+                if !found {
+                    return Err(CatalogError::NotFound);
+                }
+                true
+            } else {
+                false
+            };
             let existed = m.tree.put(p, id.as_bytes(), doc)?;
             match (existed, replace) {
-                (true, false) => Err(CatalogError::DuplicateId),
-                (false, true) => Err(CatalogError::NotFound),
-                _ => Ok(()),
+                (true, false) => return Err(CatalogError::DuplicateId),
+                (false, true) => return Err(CatalogError::NotFound),
+                _ => {}
             }
+            maintain(
+                p,
+                &indexes,
+                id.as_bytes(),
+                has_old.then_some(old.as_slice()),
+                Some(doc),
+            )
         })
     }
 
@@ -391,6 +434,7 @@ impl Database {
                 ModelRef {
                     tree,
                     schema: descriptor.schema,
+                    indexes: descriptor.indexes,
                 },
             )
         })
@@ -411,20 +455,27 @@ impl Database {
         Ok(BTree::open(pager, root)?.get(pager, id.as_bytes(), out)?)
     }
 
-    /// Deletes the document stored under `id` in `model`. Returns whether it
-    /// existed. Does not sync.
+    /// Deletes the document stored under `id` in `model` and its entry in
+    /// every index, as one pager operation. Returns whether it existed. Does
+    /// not sync. The document is read only when the model has indexes.
     ///
     /// # Errors
     ///
     /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
-    /// [`CatalogError::CorruptCatalog`], or a pager or tree error.
+    /// [`CatalogError::CorruptCatalog`], or a document, pager or tree error.
     pub fn delete(&mut self, model: &str, id: Uuid) -> Result<bool, CatalogError> {
-        let name = ModelName::parse(model)?;
-        let catalog = self.catalog;
-        let pager = self.engine.pager_mut();
-        let mut buf = Vec::new();
-        let root = lookup(catalog, pager, &name, &mut buf)?.root;
-        Ok(BTree::open(pager, root)?.delete(pager, id.as_bytes())?)
+        self.write_model(model, |p, m| {
+            let indexes = m.index_list();
+            if indexes.is_empty() {
+                return Ok(m.tree.delete(p, id.as_bytes())?);
+            }
+            let mut old = Vec::new();
+            if !m.tree.get(p, id.as_bytes(), &mut old)? {
+                return Ok(false);
+            }
+            maintain(p, &indexes, id.as_bytes(), Some(&old), None)?;
+            Ok(m.tree.delete(p, id.as_bytes())?)
+        })
     }
 
     /// Opens a cursor over the documents of `model` between `lower` and

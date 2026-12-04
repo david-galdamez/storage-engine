@@ -1,10 +1,10 @@
 //! Index tree helpers: backfill, the unique probe and the consistency check
 //! (ADR 0014, decisions 4, 7 and 12).
 //!
-//! Indexes are only kept in step with their model by `create_index` (the
-//! backfill). Until the write path maintains them (Phase 8, step 5), a
-//! document written after `create_index` is not in the index, and
-//! [`verify_indexes`] reports the mismatch.
+//! `create_index` fills an index ([`backfill`]) and `insert`, `replace` and
+//! `delete` keep it in step ([`maintain`]). The query write paths
+//! (`update_many`, `delete_many`) do not call [`maintain`] until Phase 8,
+//! step 6, so [`verify_indexes`] reports the mismatch they leave.
 
 use std::ops::Bound;
 
@@ -48,6 +48,71 @@ pub fn has_duplicate(pager: &Pager, tree: BTree, key: &[u8]) -> Result<bool, Cat
         }
     }
     Ok(false)
+}
+
+/// Updates every index in `indexes` for one document change under `id`, inside
+/// the caller's atomic operation (ADR 0014, decision 6): `old` is the stored
+/// document being replaced or deleted, `new` the one being written.
+///
+/// For each index the old and new keys are built into two buffers shared by
+/// all indexes. If they are equal the index is not written. Otherwise the old
+/// key is deleted (a missing one is ignored, [`verify_indexes`] reports it),
+/// a unique index is probed with [`has_duplicate`] and the new key is put with
+/// an empty value. The unique probe runs before the put.
+///
+/// The caller writes the document itself, and aborts the operation on any
+/// error, so a failure here leaves no trace.
+///
+/// # Errors
+///
+/// [`CatalogError::DuplicateKey`], [`CatalogError::IndexedArray`],
+/// [`CatalogError::IndexKeyTooLarge`], or a document, pager or tree error.
+pub fn maintain(
+    pager: &mut Pager,
+    indexes: &[IndexRef<'_>],
+    id: &[u8; ID_LEN],
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+) -> Result<(), CatalogError> {
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    let max = max_key_len(pager.page_size());
+    let old = old.map(DocumentRef::parse).transpose()?;
+    let new = new.map(DocumentRef::parse).transpose()?;
+    // Allowed owned buffers (ADR 0014): reused for every index.
+    let mut old_key = Vec::new();
+    let mut new_key = Vec::new();
+    for ix in indexes {
+        let has_old = match &old {
+            Some(doc) => {
+                build_key(ix.fields(), doc.root(), id, max, &mut old_key)?;
+                true
+            }
+            None => false,
+        };
+        let has_new = match &new {
+            Some(doc) => {
+                build_key(ix.fields(), doc.root(), id, max, &mut new_key)?;
+                true
+            }
+            None => false,
+        };
+        if has_old && has_new && old_key == new_key {
+            continue;
+        }
+        let tree = BTree::open(pager, ix.root())?;
+        if has_old {
+            tree.delete(pager, &old_key)?;
+        }
+        if has_new {
+            if ix.unique() && has_duplicate(pager, tree, &new_key)? {
+                return Err(CatalogError::DuplicateKey);
+            }
+            tree.put(pager, &new_key, &[])?;
+        }
+    }
+    Ok(())
 }
 
 /// Fills the empty `index` tree from every document of `model`, inside the
