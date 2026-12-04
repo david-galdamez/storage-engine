@@ -60,4 +60,22 @@ pub enum CatalogError {
     /// The file has pages but no catalog (ADR 0010, option 8).
     #[error("File written before Phase 6: start a new file")]
     NoCatalog,
+    /// An index with this name already exists on the model.
+    #[error("Index already exists")]
+    IndexExists,
+    /// The model has no index with this name.
+    #[error("Index not found")]
+    IndexNotFound,
+    /// An index definition breaks the rules of ADR 0014. The text says which.
+    #[error("Invalid index: {0}")]
+    InvalidIndex(&'static str),
+    /// A write would put a second document under the same unique index key.
+    #[error("Duplicate key in a unique index")]
+    DuplicateKey,
+    /// An index key is longer than the engine's `max_key_len`.
+    #[error("Index key is too large")]
+    IndexKeyTooLarge,
+    /// An indexed path reaches an array (multikey indexes are not supported).
+    #[error("Indexed field is an array")]
+    IndexedArray,
 }
