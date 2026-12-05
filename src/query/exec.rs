@@ -104,7 +104,8 @@ pub fn find(
                 let _flow = visit(&buf)?;
             }
         }
-        Plan::IdRange { .. } | Plan::CollectionScan => {
+        // `plan()` never returns an `IndexScan`; executing one is step 9.
+        Plan::IdRange { .. } | Plan::IndexScan { .. } | Plan::CollectionScan => {
             let (lower, upper) = match &plan {
                 Plan::IdRange { lower, upper } => (key_bound(lower), key_bound(upper)),
                 _ => (Bound::Unbounded, Bound::Unbounded),
@@ -221,7 +222,8 @@ fn write_scan(
             return Ok(());
         }
         Plan::IdRange { lower, upper } => (lower, upper),
-        Plan::CollectionScan => (Bound::Unbounded, Bound::Unbounded),
+        // `plan()` never returns an `IndexScan`; executing one is step 9.
+        Plan::IndexScan { .. } | Plan::CollectionScan => (Bound::Unbounded, Bound::Unbounded),
     };
 
     let mut last: Option<Uuid> = None;

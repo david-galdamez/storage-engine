@@ -46,7 +46,7 @@ fn filled(path: &std::path::Path, ns: &[u8]) -> Result<Database> {
     Ok(db)
 }
 
-fn plan_of(text: &str) -> Result<Plan> {
+fn plan_of(text: &str) -> Result<Plan<'static>> {
     let mut b = Vec::new();
     parse_json(text, &mut b)?;
     let d = DocumentRef::parse(&b)?;
