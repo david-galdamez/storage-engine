@@ -3,9 +3,8 @@
 //! every candidate.
 //!
 //! [`plan`] knows only `_id`. [`plan_with_indexes`] also looks at the secondary
-//! indexes of a model. Executing an [`Plan::IndexScan`] is step 9 of Phase 8:
-//! until then the executor never calls `plan_with_indexes`, and treats an
-//! `IndexScan` like a full scan.
+//! indexes of a model. The executor (`exec`) calls it for `find`, `count`,
+//! `delete_many` and the update paths, and runs a [`Plan::IndexScan`].
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -399,8 +398,7 @@ fn build<'k>(
 /// document forward in the index and visit it twice (the Halloween problem).
 /// Then the `_id` plan or a full scan is used. `delete_many` passes `None`.
 ///
-/// The bounds of an `IndexScan` borrow `keys`. This function is not wired to
-/// the executor yet (Phase 8, step 9).
+/// The bounds of an `IndexScan` borrow `keys`.
 #[must_use]
 pub fn plan_with_indexes<'k, 'b: 'k>(
     filter: &Filter<'_>,

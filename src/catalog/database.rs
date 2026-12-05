@@ -438,6 +438,42 @@ impl Database {
         })
     }
 
+    /// Runs `f` with the pager and the tree, schema and indexes of `model`:
+    /// the read-only twin of [`Database::write_model`] (ADR 0014, decision
+    /// 10). It is not an atomic operation and writes nothing. `f` can open an
+    /// index cursor and look documents up, because both only borrow `&Pager`.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
+    /// [`CatalogError::CorruptCatalog`] or a tree error (all converted into
+    /// `E`), or whatever `f` returns.
+    pub(crate) fn read_model<R, E>(
+        &self,
+        model: &str,
+        f: impl FnOnce(&Pager, ModelRef<'_>) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        E: From<CatalogError>,
+    {
+        let name = ModelName::parse(model).map_err(E::from)?;
+        let pager = self.engine.pager();
+        // Allowed owned buffer: the descriptor bytes that `ModelRef` borrows.
+        let mut buf = Vec::new();
+        let descriptor = lookup(self.catalog, pager, &name, &mut buf).map_err(E::from)?;
+        let tree = BTree::open(pager, descriptor.root)
+            .map_err(CatalogError::from)
+            .map_err(E::from)?;
+        f(
+            pager,
+            ModelRef {
+                tree,
+                schema: descriptor.schema,
+                indexes: descriptor.indexes,
+            },
+        )
+    }
+
     /// Copies the document stored under `id` in `model` into `out` (cleared
     /// first) and returns whether it exists.
     ///
