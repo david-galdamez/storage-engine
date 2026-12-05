@@ -62,7 +62,7 @@ fn user(email: &str, age: u32, city: &str) -> String {
     format!(r#"{{"email":"{email}","age":{age},"city":"{city}"}}"#)
 }
 
-fn state(db: &Database) -> (u32, u64) {
+const fn state(db: &Database) -> (u32, u64) {
     (
         db.engine().pager().page_count(),
         db.engine().pager().wal().end(),

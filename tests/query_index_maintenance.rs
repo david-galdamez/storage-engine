@@ -99,7 +99,7 @@ fn snapshot(db: &Database) -> Result<Vec<Vec<u8>>> {
     Ok(out)
 }
 
-fn state(db: &Database) -> (u32, u64) {
+const fn state(db: &Database) -> (u32, u64) {
     (
         db.engine().pager().page_count(),
         db.engine().pager().wal().end(),

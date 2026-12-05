@@ -76,7 +76,7 @@ fn listing(db: &Database) -> anyhow::Result<Vec<(String, bool, String, u32)>> {
     Ok(out)
 }
 
-fn pages(db: &Database) -> (u32, u64) {
+const fn pages(db: &Database) -> (u32, u64) {
     (
         db.engine().pager().page_count(),
         db.engine().pager().wal().end(),
