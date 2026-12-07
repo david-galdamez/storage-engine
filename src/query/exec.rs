@@ -223,6 +223,23 @@ pub fn find(
     Ok(passed)
 }
 
+/// Calls `f` with the plan that [`find`] and [`count`] would use for `filter`
+/// on `model`, with the real indexes of the model. It reads no document.
+///
+/// # Errors
+/// `Catalog` (for example `ModelNotFound`) or `Engine`.
+pub fn explain<R>(
+    db: &Database,
+    model: &str,
+    filter: &Filter<'_>,
+    f: impl FnOnce(&Plan<'_>) -> R,
+) -> Result<R, QueryError> {
+    db.read_model(model, |_, m| {
+        let mut keys = IndexKeys::new();
+        Ok(f(&choose(filter, &m, None, &mut keys)))
+    })
+}
+
 /// Counts the documents of `model` that match `filter`.
 ///
 /// With an empty filter the scan asks for keys only (`next_entry(None)`), so

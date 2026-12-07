@@ -69,6 +69,18 @@ pub enum Command {
     },
     /// Remove every document that matches a filter (`{}` removes all)
     DeleteMany { model: String, filter: String },
+    /// Create an index: `create-index <model> <name> <json-array-of-paths>
+    /// [unique]`, for example `create-index users by_age '["age"]' unique`
+    CreateIndex {
+        model: String,
+        name: String,
+        fields: String,
+        unique: Option<String>,
+    },
+    /// Drop an index of a model
+    DropIndex { model: String, name: String },
+    /// List the indexes of a model: name, fields and unique or non-unique
+    Indexes { model: String },
     /// Check the catalog and every model tree, and the page accounting
     Verify,
     /// Write every logged operation to the database file and empty the WAL

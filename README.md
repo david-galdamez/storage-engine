@@ -218,6 +218,9 @@ $ scan <model>
 $ query <model> [<filter>] [<projection>] [skip N] [limit N] [reverse]
 $ count <model> [<filter>]
 $ explain <model> <filter>
+$ create-index <model> <name> <json-array-of-paths> [unique]
+$ drop-index <model> <name>
+$ indexes <model>
 $ verify
 $ checkpoint
 $ stats
@@ -240,8 +243,9 @@ prints every document in `_id` order as `<uuid> : <json>`, with `_id` in its
 each matching document as `<uuid> : <json>`, in `_id` order (`reverse` gives
 descending order). `count <model> [<filter>]` prints the number of matches, and
 `count` with no filter counts every document. `explain <model> <filter>` prints
-the plan: `IdLookup <uuid>`, `IdRange lower ... , upper ...`, or
-`CollectionScan`. `insert` and `replace` accept extended JSON (`$uuid`,
+the plan that `query` and `count` would use, with the real indexes of the model:
+`IdLookup <uuid>`, `IdRange lower ... , upper ...`,
+`IndexScan <name> lower ..., upper ...`, or `CollectionScan`. `insert` and `replace` accept extended JSON (`$uuid`,
 `$date`, `$binary`, `$float`) as well as plain JSON.
 
 ```
@@ -255,6 +259,13 @@ IdLookup <uuid>
 
 When the JSON starts with `{`, the rest of the line is taken as raw JSON, so
 `insert users {"a": 1}` needs no quoting; `insert users '{...}'` also works.
+
+`create-index users by_age '["age"]'` builds an index over the given paths
+(a JSON array of strings, quoted so the shell-style split keeps it whole); add
+the word `unique` to reject duplicate values. It prints `OK`, or the error (for
+example a duplicate found while building a unique index). `drop-index <model>
+<name>` removes it, and `indexes <model>` prints one line per index:
+`<name> <fields as JSON array> unique|non-unique`.
 
 `verify` checks the tree invariants of the catalog and of every model, and that
 each page of the file is in a tree or on the free list. It prints `OK height=.. entries=.. node_pages=.. overflow_pages=..`.

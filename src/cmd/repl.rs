@@ -11,7 +11,6 @@ use storage_engine_rs::query::{
     self, QueryError,
     exec::{self, FindOptions},
     filter::Filter,
-    plan::plan,
     projection::Projection,
     update::Update,
 };
@@ -219,7 +218,7 @@ fn run_query(
     let filter = Filter::new(DocumentRef::parse(&filter_buf)?.root())?;
     match command {
         "count" => writeln!(out, "{}", exec::count(db, model, &filter)?)?,
-        "explain" => writeln!(out, "{}", plan(&filter))?,
+        "explain" => exec::explain(db, model, &filter, |p| writeln!(out, "{p}"))??,
         _ => {
             let projection = match json[1] {
                 Some(text) => {
@@ -423,6 +422,9 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
         commands::Command::DeleteMany { model, filter } => {
             run_write("delete-many", &model, [Some(&filter), None], 0, db, out)?;
         }
+        cmd @ (commands::Command::CreateIndex { .. }
+        | commands::Command::DropIndex { .. }
+        | commands::Command::Indexes { .. }) => index_command(cmd, db, out)?,
         commands::Command::Verify => verify(db, out)?,
         commands::Command::Checkpoint => checkpoint(db, out)?,
         commands::Command::Stats => stats(db, out)?,
@@ -432,6 +434,66 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
     }
 
     Ok(false)
+}
+
+/// Runs `create-index`, `drop-index` or `indexes`.
+fn index_command(
+    command: commands::Command,
+    db: &mut Database,
+    out: &mut impl Write,
+) -> ReplResult<()> {
+    match command {
+        commands::Command::CreateIndex {
+            model,
+            name,
+            fields,
+            unique,
+        } => create_index(&model, &name, &fields, unique.as_deref(), db, out),
+        commands::Command::DropIndex { model, name } => {
+            db.drop_index(&model, &name)?;
+            writeln!(out, "OK")?;
+            Ok(())
+        }
+        commands::Command::Indexes { model } => {
+            db.indexes(&model, |ix| {
+                let fields = serde_json::to_string(&ix.fields().collect::<Vec<_>>())
+                    .map_err(|e| CatalogError::Document(DocumentError::Json(e)))?;
+                let kind = if ix.unique() { "unique" } else { "non-unique" };
+                writeln!(out, "{} {fields} {kind}", ix.name())
+                    .map_err(|e| CatalogError::Document(DocumentError::from(e)))
+            })?;
+            Ok(())
+        }
+        _ => Err(ReplError::Input(String::from("not an index command"))),
+    }
+}
+
+/// Creates an index from a JSON array of paths and the optional word `unique`.
+fn create_index(
+    model: &str,
+    name: &str,
+    fields: &str,
+    unique: Option<&str>,
+    db: &mut Database,
+    out: &mut impl Write,
+) -> ReplResult<()> {
+    let unique = match unique {
+        None => false,
+        Some("unique") => true,
+        Some(other) => {
+            return Err(ReplError::Input(format!(
+                "unknown option '{other}', expected 'unique'"
+            )));
+        }
+    };
+    let paths: Vec<&str> = serde_json::from_str(fields).map_err(|e| {
+        ReplError::Input(format!(
+            "fields must be a JSON array of strings, like [\"a\",\"b.c\"]: {e}"
+        ))
+    })?;
+    db.create_index(model, name, &paths, unique)?;
+    writeln!(out, "OK")?;
+    Ok(())
 }
 
 /// Writes every logged operation to the database file and empties the WAL.
