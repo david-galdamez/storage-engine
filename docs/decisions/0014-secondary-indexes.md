@@ -1,6 +1,6 @@
 # 0014. Secondary indexes
 
-- Status: proposed (Phase 8, step 0, 2026-12-04)
+- Status: accepted (Phase 8, step 11, 2026-12-07)
 - Date: 2026-12-04
 
 ## Context
@@ -277,3 +277,93 @@ consequence.
 - Multikey, sparse, partial, descending fields, `$in` and `$or` index plans,
   sort on an index, cost-based plan choice, covered queries, chunked
   backfill and collation are out of scope (see the Phase 8 roadmap).
+
+## Amendments
+
+Recorded at step 11 (2026-12-07), from the code as built. The decisions above
+stand. These notes fix wording that was ambiguous and record details that the
+text left open or stated differently.
+
+### Amendment 1: object key encoding (option 3)
+
+The text said an object is "each entry (escaped key, value), ended by `0x00`".
+That was ambiguous: an empty key (`00 00`) or a key that starts with NUL
+(`00 FF`) starts with `00`, so it could be read as the object terminator. The
+encoding is now:
+
+- each object entry starts with a `01` marker byte, then the key (escaped as a
+  String, ended by `00 00`), then the value component;
+- the object ends with `00`.
+
+A component never starts with `00` (bracket bytes are `1..=9`), so `00` ends
+the object unambiguously. The order is unchanged and still equals
+`order::compare`, which the proptests in `index/key.rs` check.
+
+Option 3 did not list arrays. The encoder writes an array as its element
+components followed by `00`, so the encoder is total and order-correct. Index
+keys never contain arrays (`IndexedArray`), so this does not reach the on-disk
+format.
+
+### Amendment 2: planner as built (option 8, decision 9)
+
+- `Plan<'k>` has `IdLookup(Uuid)`, `IdRange { lower, upper }` (`Bound<Uuid>`),
+  `IndexScan { index, lower, upper }` and `CollectionScan`. The index bounds are
+  always `Included(lower)` and `Excluded(upper)`. An equality prefix `P` becomes
+  `[P, successor(P))`, and a range becomes the same shape.
+- The caller's buffers are the struct `IndexKeys` (four `Vec<u8>`: prefix, tmp,
+  lower, upper). The entry point is
+  `plan_with_indexes(filter, indexes: &[IndexRef], update: Option<&Update>,
+  keys: &mut IndexKeys) -> Plan<'k>`. It calls `plan(filter)` first, which knows
+  only `_id`, and returns an `IdLookup` unchanged.
+- The decision 9 veto is per index. An index whose fields any update path
+  touches (`Update::touches`, which uses `path::overlaps`) is skipped, and other
+  untouched indexes can still be chosen. `delete_many` passes `None`, so it
+  never vetoes.
+- Usable conditions per field: a scalar literal (a bare value, or `$eq`), and
+  `$gt`, `$gte`, `$lt`, `$lte` with a scalar literal. Other operators and
+  non-scalar literals are ignored, not vetoes. So `{"a":{"$eq":1,"$ne":2}}`
+  uses the `$eq`. Ignoring is safe because the filter is checked on every
+  candidate.
+- `$gte: null` and `$lte: null` are `$eq: null`. The text named only `$gte`.
+- `$gt: null` and `$lt: null` are ignored. They are not an empty interval.
+- Each range literal clamps the opposite side to its own type bracket. Literals
+  of different types (for example `$gt: 5, $lt: "x"`) give an inverted interval
+  (lower >= upper). The scan yields nothing, and there is no error.
+- Choice: a unique index with an equality on all its fields wins at once (the
+  first such index in descriptor order). Otherwise the index with the largest
+  `(equality prefix length, has range)` wins. A tie goes to the first index in
+  descriptor order. An index with neither an equality nor a range is skipped.
+- If a bound cannot be encoded, the planner falls back to the `_id` or scan
+  plan instead of returning an error. The read side does not check
+  `max_key_len`. A bound is still a correct bound for any length, because the
+  filter is rechecked, so an over-long literal only widens or empties the
+  scan. The limit applies on the write side only.
+- `exec::explain(db, model, filter, f)` plans with the model's real indexes and
+  passes `&Plan` to the callback. The REPL prints it with `Display`, as
+  `IndexScan <name> lower ..., upper ...`. `find`, `count` and `explain` plan
+  inside `Database::read_model`.
+- `Database::read_model` is `pub(crate)`, not part of the public API. Its
+  signature is `read_model<R, E: From<CatalogError>>(&self, model, f:
+  FnOnce(&Pager, ModelRef) -> Result<R, E>)`.
+- The test switch that forces a scan (roadmap step 9) is a
+  `#[cfg(test)]` thread-local `FORCE_SCAN` in `query/exec.rs`. It does not
+  exist in non-test builds. The equivalence proptest is in
+  `query/exec_index_tests.rs`.
+
+### Amendment 3: other details
+
+- A scalar on the way to an indexed path (for example `a` is `1` and the
+  index is on `a.b`) is indexed as `null`, like a missing field. Decision 5
+  named only missing fields.
+- `validate_spec` rejects a field equal to or nested in another field of the
+  same index (`a` and `a.b`) with `InvalidIndex`. The text did not list this.
+- A number that the encoder cannot write exactly is reported as
+  `IndexKeyTooLarge`, the same error as a long key.
+- The unique probe scans the entries that share the field prefix, and returns
+  on the first one with a different `_id`. It is not a check of only the next
+  entry. The answer is the same, and the scan also covers several existing
+  entries that share the prefix.
+- `maintain` ignores a missing old key on a delete (the `delete` result is not
+  read). `verify` reports the mismatch later.
+- `verify` runs `verify_file` over the index trees, then `verify_indexes` per
+  model (decision 12). This matches the decision.

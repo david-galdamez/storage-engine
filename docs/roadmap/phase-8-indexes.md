@@ -1,6 +1,9 @@
 # Phase 8: Secondary indexes
 
-Status: planned. ADR 0014 is proposed (step 0); it becomes accepted in step 11.
+Status: done. All steps are closed on `feat/indexes`, and ADR 0014 is accepted
+(step 11). Single-field, compound and unique indexes, and index scans in
+`find`, `count`, `delete_many` and the update paths, are in place. The
+amendments in ADR 0014 record the details fixed at close.
 
 Goal: single-field, compound and unique secondary indexes on a model. An index
 is a B+Tree whose keys are an order-preserving encoding of the indexed fields,
@@ -136,18 +139,18 @@ Each step is one commit, in order. Each commit passes `cargo fmt --check`,
 
 | # | Step | Goal | Reading | Status |
 |---|---|---|---|---|
-| 0 | ADR and roadmap | ADR 0014 (proposed), this file | Ch. 1 Primary and Secondary Indexes | In progress |
-| 1 | Key encoding | `index/{mod,key}.rs`, order-preserving encoding | Ch. 3 Binary Encoding | Pending |
-| 2 | Index specs and keys | `index/spec.rs`, `IndexRef`, `build_key`, new `CatalogError` variants | — | Pending |
-| 3 | Descriptor storage | `indexes` in the model descriptor: strict parse and encoder | Ch. 1 Data Files and Index Files | Pending |
-| 4 | Create, drop and verify indexes | `create_index`, `drop_index`, `indexes()`; `drop_model` destroys index trees | Ch. 2 B-Tree Basics; Ch. 4 Propagating Splits and Merges | Pending |
-| 5 | Maintain on insert, replace, delete | Index updates in `write_model` | Ch. 5 Recovery, Log Semantics | Pending |
-| 6 | Maintain in update and delete many | `Writer::write` gets `old: &[u8]`; index maintenance in `update_many` and `delete_many` | — | Pending |
-| 7 | Crash tests | `tests/crash.rs`, `tests/crash_model.rs` patterns for index writes | Ch. 5 Recovery, ARIES | Pending |
-| 8 | Planner | `Plan::IndexScan` and the choice order | Ch. 1 Query Processor | Pending |
-| 9 | Execution | `Database::read_model`; index scans in `find`, `count`, `delete_many` | Ch. 2 B-Tree Basics | Pending |
-| 10 | REPL | `create-index`, `drop-index`, `indexes`; `explain` prints `IndexScan` | — | Pending |
-| 11 | Docs | ADR 0014 accepted, README roadmap row 8, CLAUDE.md section 9 Indexes row | — | Pending |
+| 0 | ADR and roadmap | ADR 0014 (proposed), this file | Ch. 1 Primary and Secondary Indexes | Done (`eb8c659` docs: add phase 8 plan and ADR 0014) |
+| 1 | Key encoding | `index/{mod,key}.rs`, order-preserving encoding | Ch. 3 Binary Encoding | Done (`e9ad52c` feat(index): add order-preserving key encoding) |
+| 2 | Index specs and keys | `index/spec.rs`, `IndexRef`, `build_key`, new `CatalogError` variants | — | Done (`089ad07` feat(index): build index keys from documents) |
+| 3 | Descriptor storage | `indexes` in the model descriptor: strict parse and encoder | Ch. 1 Data Files and Index Files | Done (`e5f3986` feat(catalog): store index descriptors) |
+| 4 | Create, drop and verify indexes | `create_index`, `drop_index`, `indexes()`; `drop_model` destroys index trees | Ch. 2 B-Tree Basics; Ch. 4 Propagating Splits and Merges | Done (`016fbf5` feat(catalog): create, drop and verify indexes) |
+| 5 | Maintain on insert, replace, delete | Index updates in `write_model` | Ch. 5 Recovery, Log Semantics | Done (`bf6d537` feat(catalog): maintain indexes on insert, replace, delete) |
+| 6 | Maintain in update and delete many | `Writer::write` gets `old: &[u8]`; index maintenance in `update_many` and `delete_many` | — | Done (`1f7e586` feat(query): maintain indexes in update_many and delete_many) |
+| 7 | Crash tests | `tests/crash.rs`, `tests/crash_model.rs` patterns for index writes | Ch. 5 Recovery, ARIES | Done (`3f16c1c` test(index): add crash tests for index maintenance; `5dd24a4` test(index): make test helpers const fn for clippy) |
+| 8 | Planner | `Plan::IndexScan` and the choice order | Ch. 1 Query Processor | Done (`c5fcce6` feat(query): plan index scans) |
+| 9 | Execution | `Database::read_model`; index scans in `find`, `count`, `delete_many` | Ch. 2 B-Tree Basics | Done (`fbf5a44` feat(query): execute index scans) |
+| 10 | REPL | `create-index`, `drop-index`, `indexes`; `explain` prints `IndexScan` | — | Done (`57d08b6` feat(repl): add index commands) |
+| 11 | Docs | ADR 0014 accepted, README roadmap row 8, CLAUDE.md section 9 Indexes row | — | Done (`docs: close phase 8 indexes`, this commit) |
 
 ### Step 0: ADR and roadmap
 
@@ -223,7 +226,8 @@ Each step is one commit, in order. Each commit passes `cargo fmt --check`,
 - `tests/crash.rs` and `tests/crash_model.rs`: crash during an index write,
   during `create_index`, and during `drop_index`. After recovery, the index
   equals the model.
-- Commit: `test(index): add crash tests for index writes`
+- Commit: `test(index): add crash tests for index maintenance` (then
+  `test(index): make test helpers const fn for clippy`, a lint fix)
 
 ### Step 8: Planner
 
@@ -249,7 +253,7 @@ Each step is one commit, in order. Each commit passes `cargo fmt --check`,
 ### Step 11: Docs
 
 - ADR 0014 accepted; README roadmap row 8; CLAUDE.md section 9 Indexes row.
-- Commit: `docs: close phase 8 indexes in roadmap, README and ADRs`
+- Commit: `docs: close phase 8 indexes`
 
 ## Known limits and follow-ups (expected)
 
