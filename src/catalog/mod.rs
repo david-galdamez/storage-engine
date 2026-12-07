@@ -7,6 +7,7 @@
 pub mod database;
 pub mod descriptor;
 pub mod error;
+pub(crate) mod indexing;
 pub mod name;
 pub mod schema;
 

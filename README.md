@@ -8,12 +8,13 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 7 are done: an on-disk pager with a buffer pool, a
+> **Status:** Phases 0 to 8 are done: an on-disk pager with a buffer pool, a
 > persistent B+Tree behind a `StorageEngine` trait, a write-ahead log that makes
 > every B+Tree operation atomic and durable across crashes, a binary document
 > format with a UUID v7 `_id` and JSON input and output, a catalog of models with
-> per-model validation schemas, JSON filters and projections, and partial
-> updates with `delete_many`, tested through a REPL. Nothing here is
+> per-model validation schemas, JSON filters and projections, partial updates
+> with `delete_many`, and secondary indexes (single-field, compound and unique,
+> with index scans in queries), tested through a REPL. Nothing here is
 > production-ready. The project has no final name yet.
 
 ---
@@ -183,7 +184,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 5     | Binary document format with in-place field access, UUID `_id`             | Done        |
 | 6     | Databases, models (collections), catalog and per-model validation         | Done        |
 | 7     | [Query engine: JSON filters, projections and partial updates](docs/roadmap/phase-7-query.md) | Done        |
-| 8     | Secondary indexes: single-field, compound, unique                         | Planned     |
+| 8     | [Secondary indexes: single-field, compound, unique, index scans](docs/roadmap/phase-8-indexes.md) | Done        |
 | 9     | ACID transactions (concurrency control: MVCC vs. locking, to be decided)  | Planned     |
 | 10    | Aggregation pipeline                                                      | Planned     |
 | 11    | Async TCP server (tokio), binary wire protocol, separate client binary    | Planned     |
@@ -218,6 +219,9 @@ $ scan <model>
 $ query <model> [<filter>] [<projection>] [skip N] [limit N] [reverse]
 $ count <model> [<filter>]
 $ explain <model> <filter>
+$ create-index <model> <name> <json-array-of-paths> [unique]
+$ drop-index <model> <name>
+$ indexes <model>
 $ verify
 $ checkpoint
 $ stats
@@ -237,11 +241,13 @@ prints every document in `_id` order as `<uuid> : <json>`, with `_id` in its
 `{"$uuid"}` form inside the JSON.
 
 `query <model> [<filter>] [<projection>] [skip N] [limit N] [reverse]` prints
-each matching document as `<uuid> : <json>`, in `_id` order (`reverse` gives
-descending order). `count <model> [<filter>]` prints the number of matches, and
-`count` with no filter counts every document. `explain <model> <filter>` prints
-the plan: `IdLookup <uuid>`, `IdRange lower ... , upper ...`, or
-`CollectionScan`. `insert` and `replace` accept extended JSON (`$uuid`,
+each matching document as `<uuid> : <json>`, in `_id` order, or in index order
+when the planner uses an index (`reverse` gives descending order of either).
+`count <model> [<filter>]` prints the number of matches, and `count` with no
+filter counts every document. `explain <model> <filter>` prints
+the plan that `query` and `count` would use, with the real indexes of the model:
+`IdLookup <uuid>`, `IdRange lower ... , upper ...`,
+`IndexScan <name> lower ..., upper ...`, or `CollectionScan`. `insert` and `replace` accept extended JSON (`$uuid`,
 `$date`, `$binary`, `$float`) as well as plain JSON.
 
 ```
@@ -255,6 +261,13 @@ IdLookup <uuid>
 
 When the JSON starts with `{`, the rest of the line is taken as raw JSON, so
 `insert users {"a": 1}` needs no quoting; `insert users '{...}'` also works.
+
+`create-index users by_age '["age"]'` builds an index over the given paths
+(a JSON array of strings, quoted so the shell-style split keeps it whole); add
+the word `unique` to reject duplicate values. It prints `OK`, or the error (for
+example a duplicate found while building a unique index). `drop-index <model>
+<name>` removes it, and `indexes <model>` prints one line per index:
+`<name> <fields as JSON array> unique|non-unique`.
 
 `verify` checks the tree invariants of the catalog and of every model, and that
 each page of the file is in a tree or on the free list. It prints `OK height=.. entries=.. node_pages=.. overflow_pages=..`.

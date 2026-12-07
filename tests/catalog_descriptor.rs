@@ -8,7 +8,7 @@ use storage_engine_rs::storage::pager::types::PageId;
 
 fn encoded(root: u32, schema: Option<&str>) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
-    let len = encode(PageId::new(root), schema, &mut out)?;
+    let len = encode(PageId::new(root), schema, &[], &mut out)?;
     ensure!(len == out.len(), "length");
     Ok(out)
 }
@@ -137,11 +137,12 @@ fn strict_decode_rejections() -> anyhow::Result<()> {
 #[test]
 fn encode_rejects_an_invalid_schema() -> anyhow::Result<()> {
     let mut out = Vec::new();
-    let result = encode(PageId::new(1), Some(r#"{"bogus":1}"#), &mut out);
+    let result = encode(PageId::new(1), Some(r#"{"bogus":1}"#), &[], &mut out);
     ensure!(matches!(result, Err(CatalogError::InvalidSchema { .. })));
     let result = encode(
         PageId::new(1),
         Some(r#"{"type":"string"}"#),
+        &[],
         &mut Vec::new(),
     );
     ensure!(matches!(result, Err(CatalogError::InvalidSchema { .. })));
@@ -151,7 +152,7 @@ fn encode_rejects_an_invalid_schema() -> anyhow::Result<()> {
 #[test]
 fn encode_rejects_malformed_schema_json() -> anyhow::Result<()> {
     for text in ["{", "[]", "1", r#"{"a":}"#, ""] {
-        let result = encode(PageId::new(1), Some(text), &mut Vec::new());
+        let result = encode(PageId::new(1), Some(text), &[], &mut Vec::new());
         ensure!(matches!(result, Err(CatalogError::Document(_))), "{text}");
     }
     Ok(())

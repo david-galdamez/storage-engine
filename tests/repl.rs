@@ -191,3 +191,128 @@ fn killed_after_update_many_keeps_the_update() -> anyhow::Result<()> {
     anyhow::ensure!(out.contains("2\n"), "missing count: {out:?}");
     Ok(())
 }
+
+#[test]
+fn index_commands_round_trip() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let out = run_repl(
+        &db,
+        "create-model m\n\
+         create-index m by_a '[\"a\"]'\n\
+         create-index m by_ab '[\"a\",\"b.c\"]' unique\n\
+         indexes m\n\
+         drop-index m by_a\n\
+         indexes m\n\
+         drop-index m by_a\n",
+    )?;
+    anyhow::ensure!(
+        out.contains("by_a [\"a\"] non-unique\n"),
+        "unexpected output: {out:?}"
+    );
+    anyhow::ensure!(
+        out.contains("by_ab [\"a\",\"b.c\"] unique\n"),
+        "unexpected output: {out:?}"
+    );
+    // The second listing no longer has by_a; the second drop fails.
+    anyhow::ensure!(
+        out.matches("by_a [").count() == 1,
+        "by_a listed twice: {out:?}"
+    );
+    anyhow::ensure!(out.contains("Catalog error"), "no error: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn unique_index_rejects_duplicates_and_verify_passes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let out = run_repl(
+        &db,
+        "create-model m\n\
+         insert m {\"a\":1}\n\
+         create-index m u '[\"a\"]' unique\n\
+         insert m {\"a\":1}\n\
+         insert m {\"a\":2}\n\
+         update-many m {\"a\":2} {\"$set\":{\"a\":3}}\n\
+         delete-many m {\"a\":1}\n\
+         count m\n\
+         verify\n",
+    )?;
+    anyhow::ensure!(out.contains("Catalog error"), "no unique error: {out:?}");
+    anyhow::ensure!(out.contains("matched=1 modified=1"), "no update: {out:?}");
+    anyhow::ensure!(out.contains("deleted=1"), "no delete: {out:?}");
+    anyhow::ensure!(out.contains("OK height="), "verify failed: {out:?}");
+    // Create-index on existing duplicates fails.
+    let out = run_repl(
+        &db,
+        "insert m {\"a\":3}\ndrop-index m u\ncreate-index m u2 '[\"a\"]' unique\nverify\n",
+    )?;
+    anyhow::ensure!(out.contains("Catalog error"), "no backfill error: {out:?}");
+    anyhow::ensure!(out.contains("OK height="), "verify failed: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn explain_shows_index_id_and_scan_plans() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let out = run_repl(
+        &db,
+        "create-model m\ncreate-index m by_a '[\"a\"]'\nexplain m {\"a\":1}\nexplain m {\"b\":1}\n\
+         explain m {\"_id\":{\"$uuid\":\"01890000-0000-7000-8000-000000000000\"}}\n",
+    )?;
+    anyhow::ensure!(
+        out.contains("IndexScan by_a lower "),
+        "no IndexScan: {out:?}"
+    );
+    anyhow::ensure!(out.contains("CollectionScan"), "no CollectionScan: {out:?}");
+    anyhow::ensure!(out.contains("IdLookup "), "no IdLookup: {out:?}");
+    // Without the index the same filter is a collection scan.
+    let out = run_repl(&db, "drop-index m by_a\nexplain m {\"a\":1}\n")?;
+    anyhow::ensure!(!out.contains("IndexScan"), "index still used: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn index_command_bad_arguments_are_input_errors() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let out = run_repl(
+        &db,
+        "create-model m\n\
+         create-index m x 'a'\n\
+         create-index m x '[1]'\n\
+         create-index m x '[\"a\"]' bogus\n\
+         create-index m x\n\
+         indexes nope\n",
+    )?;
+    anyhow::ensure!(
+        out.matches("InputError: ").count() == 3,
+        "expected 3 input errors: {out:?}"
+    );
+    anyhow::ensure!(out.contains("Catalog error"), "no unknown model: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn indexes_persist_across_reopen() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    run_repl(
+        &db,
+        "create-model m\ninsert m {\"a\":1}\ncreate-index m by_a '[\"a\"]' unique\n",
+    )?;
+    let out = run_repl(
+        &db,
+        "indexes m\nexplain m {\"a\":1}\ninsert m {\"a\":1}\nverify\n",
+    )?;
+    anyhow::ensure!(out.contains("by_a [\"a\"] unique"), "lost index: {out:?}");
+    anyhow::ensure!(out.contains("IndexScan by_a"), "lost plan: {out:?}");
+    anyhow::ensure!(
+        out.contains("Catalog error"),
+        "unique not enforced: {out:?}"
+    );
+    anyhow::ensure!(out.contains("OK height="), "verify failed: {out:?}");
+    Ok(())
+}

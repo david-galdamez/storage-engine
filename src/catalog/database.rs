@@ -11,11 +11,13 @@
 use std::ops::Bound;
 use std::path::Path;
 
-use crate::catalog::descriptor::{self, Descriptor};
+use crate::catalog::descriptor::{self, Descriptor, IndexFields, IndexInput};
 use crate::catalog::error::CatalogError;
+use crate::catalog::indexing::{backfill, maintain, verify_indexes};
 use crate::catalog::name::ModelName;
 use crate::catalog::schema::validate;
-use crate::document::{DocumentRef, ObjectRef, Uuid};
+use crate::document::{ArrayRef, DocumentRef, ObjectRef, Uuid};
+use crate::index::spec::{IndexRef, MAX_INDEXES, validate_spec};
 use crate::storage::btree::{BTree, BTreeEngine, BTreeScan, TreeStats, verify_file};
 use crate::storage::engine::{Direction, EngineCursor, StorageEngine};
 use crate::storage::pager::disk::{Pager, PagerOptions};
@@ -35,6 +37,23 @@ pub(crate) struct ModelRef<'b> {
     pub(crate) tree: BTree,
     /// The validation schema, borrowed from the descriptor buffer.
     pub(crate) schema: Option<ObjectRef<'b>>,
+    /// The stored index array, borrowed from the descriptor buffer. Use
+    /// [`ModelRef::index_list`] to read it.
+    pub(crate) indexes: Option<ArrayRef<'b>>,
+}
+
+impl<'b> ModelRef<'b> {
+    /// The indexes of the model, in creation order: at most [`MAX_INDEXES`]
+    /// small views. An empty `Vec` does not allocate.
+    pub(crate) fn index_list(&self) -> Vec<IndexRef<'b>> {
+        Descriptor {
+            root: self.tree.root(),
+            schema: self.schema,
+            indexes: self.indexes,
+        }
+        .indexes()
+        .collect()
+    }
 }
 
 /// Checks a document before it is written under `id`: it parses, its `_id` is
@@ -81,6 +100,21 @@ fn lookup<'b>(
         return Err(CatalogError::ModelNotFound);
     }
     Descriptor::parse(buf)
+}
+
+/// Rewrites the descriptor of `name` with `indexes`, keeping its root and
+/// schema.
+fn store_descriptor(
+    pager: &mut Pager,
+    catalog: BTree,
+    name: &ModelName<'_>,
+    descriptor: &Descriptor<'_>,
+    indexes: &[IndexInput<'_>],
+) -> Result<(), CatalogError> {
+    let mut out = Vec::new();
+    descriptor::encode_stored(descriptor.root, descriptor.schema, indexes, &mut out)?;
+    catalog.put(pager, name.as_bytes(), &out)?;
+    Ok(())
 }
 
 impl Database {
@@ -154,14 +188,14 @@ impl Database {
             }
             let tree = BTree::create(p)?;
             buf.clear();
-            descriptor::encode(tree.root(), schema_json, &mut buf)?;
+            descriptor::encode(tree.root(), schema_json, &[], &mut buf)?;
             catalog.put(p, name.as_bytes(), &buf)?;
             Ok(())
         })
     }
 
-    /// Drops a model: frees every page of its tree, overflow chains included
-    /// ([`BTree::destroy`]), and deletes its descriptor from the catalog, as
+    /// Drops a model: frees every page of its tree and of its index trees,
+    /// overflow chains included ([`BTree::destroy`]), and deletes its descriptor from the catalog, as
     /// one pager operation. Any error aborts it, so the file is left as it
     /// was. Does not sync.
     ///
@@ -181,11 +215,114 @@ impl Database {
             if !catalog.get(p, name.as_bytes(), &mut buf)? {
                 return Err(CatalogError::ModelNotFound);
             }
-            let root = Descriptor::parse(&buf)?.root;
-            BTree::open(p, root)?.destroy(p)?;
+            let descriptor = Descriptor::parse(&buf)?;
+            for ix in descriptor.indexes() {
+                BTree::open(p, ix.root())?.destroy(p)?;
+            }
+            BTree::open(p, descriptor.root)?.destroy(p)?;
             catalog.delete(p, name.as_bytes())?;
             Ok(())
         })
+    }
+
+    /// Creates an index on `model` over `fields` and fills it from the
+    /// existing documents, as one pager operation (ADR 0014, decision 7). Any
+    /// error aborts it, so the file is left as it was (same page count,
+    /// nothing logged). Does not sync.
+    ///
+    /// Each document gets one entry `enc(fields) ++ _id` with an empty value.
+    /// The backfill re-seeks the model tree once per document (ADR 0013).
+    ///
+    /// Later [`Database::insert`], [`Database::replace`] and
+    /// [`Database::delete`] keep the index in step, and so do the query write
+    /// paths (`update_many`, `update_one`, `delete_many`).
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`] or [`CatalogError::InvalidIndex`] for a
+    /// bad spec, [`CatalogError::ModelNotFound`], [`CatalogError::IndexExists`],
+    /// [`CatalogError::InvalidIndex`] if the model already has
+    /// [`MAX_INDEXES`] indexes, [`CatalogError::DuplicateKey`] (unique index),
+    /// [`CatalogError::IndexedArray`], [`CatalogError::IndexKeyTooLarge`], or
+    /// a document, pager or tree error.
+    pub fn create_index(
+        &mut self,
+        model: &str,
+        name: &str,
+        fields: &[&str],
+        unique: bool,
+    ) -> Result<(), CatalogError> {
+        validate_spec(name, fields)?;
+        let model_name = ModelName::parse(model)?;
+        let catalog = self.catalog;
+        self.engine.pager_mut().atomic(|p| {
+            let mut buf = Vec::new();
+            let descriptor = lookup(catalog, p, &model_name, &mut buf)?;
+            if descriptor.index(name).is_some() {
+                return Err(CatalogError::IndexExists);
+            }
+            if descriptor.indexes().count() >= MAX_INDEXES {
+                return Err(CatalogError::InvalidIndex("model has too many indexes"));
+            }
+            let model_tree = BTree::open(p, descriptor.root)?;
+            let index_tree = BTree::create(p)?;
+            backfill(p, model_tree, index_tree, fields, unique)?;
+
+            let mut inputs: Vec<IndexInput<'_>> =
+                descriptor.indexes().map(IndexInput::from).collect();
+            inputs.push(IndexInput {
+                name,
+                fields: IndexFields::Paths(fields),
+                unique,
+                root: index_tree.root(),
+            });
+            store_descriptor(p, catalog, &model_name, &descriptor, &inputs)
+        })
+    }
+
+    /// Drops the index `name` of `model`: frees every page of its tree and
+    /// rewrites the model descriptor without it, as one pager operation. Any
+    /// error aborts it. Does not sync.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
+    /// [`CatalogError::IndexNotFound`], [`CatalogError::CorruptCatalog`], or a
+    /// pager or tree error.
+    pub fn drop_index(&mut self, model: &str, name: &str) -> Result<(), CatalogError> {
+        let model_name = ModelName::parse(model)?;
+        let catalog = self.catalog;
+        self.engine.pager_mut().atomic(|p| {
+            let mut buf = Vec::new();
+            let descriptor = lookup(catalog, p, &model_name, &mut buf)?;
+            let ix = descriptor.index(name).ok_or(CatalogError::IndexNotFound)?;
+            BTree::open(p, ix.root())?.destroy(p)?;
+            let inputs: Vec<IndexInput<'_>> = descriptor
+                .indexes()
+                .filter(|other| other.name() != name)
+                .map(IndexInput::from)
+                .collect();
+            store_descriptor(p, catalog, &model_name, &descriptor, &inputs)
+        })
+    }
+
+    /// Calls `f` with each index of `model`, in creation order: name, fields
+    /// and `unique` are on the [`IndexRef`]. The view borrows a buffer that is
+    /// dropped when this returns.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
+    /// [`CatalogError::CorruptCatalog`], or whatever `f` returns.
+    pub fn indexes(
+        &self,
+        model: &str,
+        mut f: impl FnMut(IndexRef<'_>) -> Result<(), CatalogError>,
+    ) -> Result<(), CatalogError> {
+        let name = ModelName::parse(model)?;
+        let mut buf = Vec::new();
+        let descriptor = lookup(self.catalog, self.engine.pager(), &name, &mut buf)?;
+        descriptor.indexes().try_for_each(&mut f)
     }
 
     /// Inserts the document `doc` under `id` in `model`, as one pager
@@ -195,7 +332,8 @@ impl Database {
     ///
     /// [`CatalogError::DuplicateId`] if `id` exists (the operation aborts, so
     /// the old value is kept), plus the errors of [`Database::replace`] other
-    /// than `NotFound`.
+    /// than `NotFound`. Every index of the model is updated in the same
+    /// operation; see [`Database::replace`] for the index errors.
     pub fn insert(&mut self, model: &str, id: Uuid, doc: &[u8]) -> Result<(), CatalogError> {
         self.put_document(model, id, doc, false)
     }
@@ -209,15 +347,20 @@ impl Database {
     /// [`CatalogError::Document`] if `doc` is not a valid document,
     /// [`CatalogError::IdMismatch`] if its `_id` is not `id`,
     /// [`CatalogError::Validation`] against the model schema,
-    /// [`CatalogError::NotFound`] if `id` does not exist, or a pager or tree
-    /// error. Any error aborts the operation.
+    /// [`CatalogError::NotFound`] if `id` does not exist,
+    /// [`CatalogError::DuplicateKey`] (unique index),
+    /// [`CatalogError::IndexedArray`], [`CatalogError::IndexKeyTooLarge`], or
+    /// a pager or tree error. Any error aborts the operation, indexes
+    /// included. An index whose key does not change is not written.
     pub fn replace(&mut self, model: &str, id: Uuid, doc: &[u8]) -> Result<(), CatalogError> {
         self.put_document(model, id, doc, true)
     }
 
-    /// Shared by insert and replace: parse, check `_id`, validate, then `put`.
-    /// The `put` tells whether the key existed. If that disagrees with
-    /// `replace`, the error aborts the operation and undoes the write.
+    /// Shared by insert and replace: parse, check `_id`, validate, then `put`
+    /// and update the indexes (ADR 0014, decision 6). The `put` tells whether
+    /// the key existed. If that disagrees with `replace`, the error aborts the
+    /// operation and undoes the write. The old document is read only when the
+    /// model has indexes and this is a replace.
     fn put_document(
         &mut self,
         model: &str,
@@ -227,12 +370,30 @@ impl Database {
     ) -> Result<(), CatalogError> {
         self.write_model(model, |p, m| {
             check_document(m.schema, id, doc)?;
+            let indexes = m.index_list();
+            let mut old = Vec::new();
+            let has_old = if replace && !indexes.is_empty() {
+                let found = m.tree.get(p, id.as_bytes(), &mut old)?;
+                if !found {
+                    return Err(CatalogError::NotFound);
+                }
+                true
+            } else {
+                false
+            };
             let existed = m.tree.put(p, id.as_bytes(), doc)?;
             match (existed, replace) {
-                (true, false) => Err(CatalogError::DuplicateId),
-                (false, true) => Err(CatalogError::NotFound),
-                _ => Ok(()),
+                (true, false) => return Err(CatalogError::DuplicateId),
+                (false, true) => return Err(CatalogError::NotFound),
+                _ => {}
             }
+            maintain(
+                p,
+                &indexes,
+                id.as_bytes(),
+                has_old.then_some(old.as_slice()),
+                Some(doc),
+            )
         })
     }
 
@@ -271,9 +432,46 @@ impl Database {
                 ModelRef {
                     tree,
                     schema: descriptor.schema,
+                    indexes: descriptor.indexes,
                 },
             )
         })
+    }
+
+    /// Runs `f` with the pager and the tree, schema and indexes of `model`:
+    /// the read-only twin of [`Database::write_model`] (ADR 0014, decision
+    /// 10). It is not an atomic operation and writes nothing. `f` can open an
+    /// index cursor and look documents up, because both only borrow `&Pager`.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
+    /// [`CatalogError::CorruptCatalog`] or a tree error (all converted into
+    /// `E`), or whatever `f` returns.
+    pub(crate) fn read_model<R, E>(
+        &self,
+        model: &str,
+        f: impl FnOnce(&Pager, ModelRef<'_>) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        E: From<CatalogError>,
+    {
+        let name = ModelName::parse(model).map_err(E::from)?;
+        let pager = self.engine.pager();
+        // Allowed owned buffer: the descriptor bytes that `ModelRef` borrows.
+        let mut buf = Vec::new();
+        let descriptor = lookup(self.catalog, pager, &name, &mut buf).map_err(E::from)?;
+        let tree = BTree::open(pager, descriptor.root)
+            .map_err(CatalogError::from)
+            .map_err(E::from)?;
+        f(
+            pager,
+            ModelRef {
+                tree,
+                schema: descriptor.schema,
+                indexes: descriptor.indexes,
+            },
+        )
     }
 
     /// Copies the document stored under `id` in `model` into `out` (cleared
@@ -291,20 +489,27 @@ impl Database {
         Ok(BTree::open(pager, root)?.get(pager, id.as_bytes(), out)?)
     }
 
-    /// Deletes the document stored under `id` in `model`. Returns whether it
-    /// existed. Does not sync.
+    /// Deletes the document stored under `id` in `model` and its entry in
+    /// every index, as one pager operation. Returns whether it existed. Does
+    /// not sync. The document is read only when the model has indexes.
     ///
     /// # Errors
     ///
     /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
-    /// [`CatalogError::CorruptCatalog`], or a pager or tree error.
+    /// [`CatalogError::CorruptCatalog`], or a document, pager or tree error.
     pub fn delete(&mut self, model: &str, id: Uuid) -> Result<bool, CatalogError> {
-        let name = ModelName::parse(model)?;
-        let catalog = self.catalog;
-        let pager = self.engine.pager_mut();
-        let mut buf = Vec::new();
-        let root = lookup(catalog, pager, &name, &mut buf)?.root;
-        Ok(BTree::open(pager, root)?.delete(pager, id.as_bytes())?)
+        self.write_model(model, |p, m| {
+            let indexes = m.index_list();
+            if indexes.is_empty() {
+                return Ok(m.tree.delete(p, id.as_bytes())?);
+            }
+            let mut old = Vec::new();
+            if !m.tree.get(p, id.as_bytes(), &mut old)? {
+                return Ok(false);
+            }
+            maintain(p, &indexes, id.as_bytes(), Some(&old), None)?;
+            Ok(m.tree.delete(p, id.as_bytes())?)
+        })
     }
 
     /// Opens a cursor over the documents of `model` between `lower` and
@@ -360,22 +565,38 @@ impl Database {
         Ok(())
     }
 
-    /// Checks the catalog tree and every model tree, and that every page of
-    /// the file is in exactly one of them or on the free list
-    /// ([`verify_file`]).
+    /// Checks the catalog tree, every model tree and every index tree, and
+    /// that every page of the file is in exactly one of them or on the free
+    /// list ([`verify_file`]). Then, for each model with indexes, checks that
+    /// every document's key is in each index, that unique indexes have no
+    /// duplicate prefix, and that each index has as many entries as the model
+    /// has documents (ADR 0014, decision 12).
+    ///
+    /// The returned [`TreeStats`] sum all trees: index leaf and internal pages
+    /// are in `node_pages`, and index entries are in `entries` next to the
+    /// documents and catalog entries.
     ///
     /// # Errors
     ///
-    /// [`CatalogError::Engine`] for a violation, or the errors of
+    /// [`CatalogError::Engine`] for a violation, [`CatalogError::CorruptCatalog`]
+    /// for an index that does not match its model, or the errors of
     /// [`Database::models`].
     pub fn verify(&self) -> Result<TreeStats, CatalogError> {
+        let pager = self.engine.pager();
         let mut trees = vec![self.catalog];
         self.models(|_, descriptor| {
-            trees.push(BTree::open(self.engine.pager(), descriptor.root)?);
+            trees.push(BTree::open(pager, descriptor.root)?);
+            for ix in descriptor.indexes() {
+                trees.push(BTree::open(pager, ix.root())?);
+            }
             Ok(())
         })?;
+        let stats = verify_file(pager, &trees)?;
 
-        Ok(verify_file(self.engine.pager(), &trees)?)
+        self.models(|_, descriptor| {
+            verify_indexes(pager, BTree::open(pager, descriptor.root)?, &descriptor)
+        })?;
+        Ok(stats)
     }
 
     /// The engine under the database.

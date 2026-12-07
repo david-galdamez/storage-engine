@@ -122,6 +122,14 @@ impl<'u> Update<'u> {
         .flat_map(|(op, args)| args.into_iter().map(move |(path, v)| (op, path, v)))
     }
 
+    /// True if any update path overlaps `field` (equal, or one is a
+    /// segment-wise prefix of the other). The planner uses this to keep an
+    /// update from scanning an index it changes (ADR 0014, decision 9).
+    #[must_use]
+    pub fn touches(&self, field: &str) -> bool {
+        self.paths().any(|(_, path, _)| overlaps(path, field))
+    }
+
     /// Rejects equal or nested paths across all operators. O(n^2) over at
     /// most `MAX_UPDATE_PATHS` paths.
     fn check_conflicts(&self) -> Result<(), QueryError> {

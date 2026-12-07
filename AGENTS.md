@@ -188,8 +188,8 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | Validation            | Per-model JSON Schema subset (ten type names), checked on insert and replace, fixed at creation (ADR 0011) |
 | Document format       | Custom binary format, in-place field access           |
 | Document `_id`        | UUID                                                  |
-| Query language | JSON filters (MongoDB-style) over borrowed documents, `_id` planner, push executor; aggregations in Phase 10 (ADR 0012); `$set`/`$unset`/`$inc` rebuild-on-write, one atomic per multi-document write (ADR 0013) |
-| Indexes               | Single-field, compound, unique, early on              |
+| Query language | JSON filters (MongoDB-style) over borrowed documents, planner over `_id` and secondary indexes, push executor; aggregations in Phase 10 (ADR 0012); `$set`/`$unset`/`$inc` rebuild-on-write, one atomic per multi-document write (ADR 0013) |
+| Indexes | Index descriptors inside the model descriptor, one B+Tree per index with key `enc(fields) ++ _id` and empty value; order-preserving encoding equal to `order::compare`; single-field, compound, unique (prefix probe); maintained in the same atomic operation as the document; arrays rejected; planner picks index scans; REPL `create-index`, `drop-index`, `indexes` (ADR 0014) |
 | Transactions          | ACID, multi-document                                  |
 | Networking            | Async `tokio`, custom binary protocol                 |
 | Binaries              | Separate server and client (the REPL is temporary)    |
