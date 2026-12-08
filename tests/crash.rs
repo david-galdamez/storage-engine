@@ -32,6 +32,11 @@
 //! Also: a corrupt record drops itself and every later one, a database written
 //! after recovering a torn tail survives a second crash, and a page torn
 //! outside the WAL is found by `verify_file` (and not repaired).
+//!
+//! Explicit transactions (ADR 0015) are covered by these scenarios too: a
+//! committed transaction is one record with the same format and the same write
+//! order as an atomic operation, so `Ek`, `Dk` and every state above apply to it
+//! unchanged. `tests/crash_model.rs` generates transactions as records.
 
 #[path = "support/db.rs"]
 mod db;
