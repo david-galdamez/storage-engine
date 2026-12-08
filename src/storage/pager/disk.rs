@@ -306,6 +306,7 @@ impl Pager {
     /// - [`PagerError::Corrupted`] with `page_id` if the checksum is wrong. A
     ///   page that was allocated but never written always fails here.
     /// - [`PagerError::Poisoned`] if an earlier commit failed.
+    /// - [`PagerError::TransactionAborted`] if the open transaction is doomed.
     ///
     /// Inside an operation, a page changed earlier in the same operation is
     /// read from memory (read-your-writes).
@@ -328,6 +329,9 @@ impl Pager {
         }
 
         if let Some(op) = &self.op {
+            if op.doomed {
+                return Err(PagerError::TransactionAborted);
+            }
             if let Some(image) = op.dirty.get(&page_id) {
                 buffer.copy_from_slice(image);
                 return verify(page_id, buffer);
@@ -755,8 +759,25 @@ impl Pager {
         f: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<T, E> {
         self.check_poisoned()?;
-        if self.op.is_some() {
-            return f(self);
+        if let Some(op) = &mut self.op {
+            if op.doomed {
+                return Err(PagerError::TransactionAborted.into());
+            }
+            if !op.explicit || op.in_statement {
+                return f(self);
+            }
+            // Statement boundary of an explicit transaction (ADR 0015): a
+            // failure after staging a page dooms it; one before keeps it usable.
+            op.in_statement = true;
+            let writes_before = op.writes;
+            let result = f(self);
+            if let Some(op) = &mut self.op {
+                op.in_statement = false;
+                if result.is_err() && op.writes != writes_before {
+                    op.doomed = true;
+                }
+            }
+            return result;
         }
 
         self.begin_op(false);
@@ -801,17 +822,24 @@ impl Pager {
     ///
     /// - [`PagerError::Poisoned`] if an earlier commit failed.
     /// - [`PagerError::NoTransaction`] if no explicit transaction is open.
+    /// - [`PagerError::TransactionAborted`] if a statement failed after
+    ///   staging a page; the transaction is closed as an abort.
     /// - The commit errors of [`Pager::atomic`].
     pub fn commit_transaction(&mut self) -> Result<(), PagerError> {
         self.check_poisoned()?;
         if !self.in_transaction() {
             return Err(PagerError::NoTransaction);
         }
+        if matches!(&self.op, Some(op) if op.doomed) {
+            self.abort_op();
+            return Err(PagerError::TransactionAborted);
+        }
         self.commit_op()
     }
 
-    /// Aborts the open transaction: drops its pages and restores the file
-    /// header. Nothing was written to the WAL or the database file (no-steal).
+    /// Aborts the open transaction (doomed or not): drops its pages and
+    /// restores the file header. Nothing was written to the WAL or the
+    /// database file (no-steal).
     ///
     /// # Errors
     ///
@@ -839,6 +867,9 @@ impl Pager {
             header_before: self.file_header,
             lsn: self.wal.next_lsn(),
             explicit,
+            in_statement: false,
+            writes: 0,
+            doomed: false,
         });
     }
 
@@ -980,6 +1011,7 @@ impl Drop for Pager {
 
 /// Copies `image` into the operation's dirty map, reusing the entry's buffer.
 fn stage_image(op: &mut OpState, id: PageId, image: &[u8]) {
+    op.writes = op.writes.saturating_add(1);
     if let Some(slot) = op.dirty.get_mut(&id) {
         slot.clear();
         slot.extend_from_slice(image);

@@ -177,4 +177,12 @@ pub enum PagerError {
     /// explicit transaction open.
     #[error("No transaction in progress")]
     NoTransaction,
+
+    /// The open transaction is doomed: a statement failed after it had staged
+    /// at least one page, so the transaction may hold a half-applied
+    /// statement. Reads, writes and `commit_transaction` return this; commit
+    /// closes the transaction as an abort, and `abort_transaction` closes it
+    /// too (ADR 0015).
+    #[error("Transaction aborted by a failed statement")]
+    TransactionAborted,
 }

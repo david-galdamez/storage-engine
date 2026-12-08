@@ -157,3 +157,101 @@ fn aborted_growth_keeps_the_file_length() -> Result<()> {
     ensure!(fs::metadata(&path)?.len() == len);
     Ok(())
 }
+
+/// A statement that stages a page and then fails.
+fn failing_write(pager: &mut Pager) -> Result<(), PagerError> {
+    pager.atomic(|p| {
+        p.allocate_page()?;
+        Err(PagerError::NoTransaction)
+    })
+}
+
+#[test]
+fn statement_failing_before_staging_keeps_the_transaction_usable() -> Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut pager = new_pager(&path)?;
+    let tree = BTree::create(&mut pager)?;
+    pager.begin_transaction()?;
+    let r: Result<(), PagerError> = pager.atomic(|_| Err(PagerError::NoTransaction));
+    ensure!(matches!(r, Err(PagerError::NoTransaction)));
+    tree.put(&mut pager, b"k", b"v")?;
+    pager.commit_transaction()?;
+    ensure!(get(tree, &pager, b"k")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn statement_failing_after_staging_dooms_the_transaction() -> Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut pager = new_pager(&path)?;
+    let tree = BTree::create(&mut pager)?;
+    pager.checkpoint()?;
+    let bytes = fs::read(&path)?;
+    let wal_end = pager.wal().end();
+    let (count, free) = (pager.page_count(), pager.free_page_count());
+    let records = wal_records(&path)?;
+
+    pager.begin_transaction()?;
+    tree.put(&mut pager, b"early", b"v")?;
+    ensure!(matches!(
+        failing_write(&mut pager),
+        Err(PagerError::NoTransaction)
+    ));
+    ensure!(pager.in_transaction(), "stays open while doomed");
+
+    let mut buf = vec![0u8; pager.page_size().as_usize()];
+    ensure!(matches!(
+        pager.read_page(tree.root(), &mut buf),
+        Err(PagerError::TransactionAborted)
+    ));
+    ensure!(tree.put(&mut pager, b"k", b"v").is_err());
+    ensure!(matches!(
+        pager.atomic(|_| Ok::<(), PagerError>(())),
+        Err(PagerError::TransactionAborted)
+    ));
+    ensure!(matches!(
+        pager.commit_transaction(),
+        Err(PagerError::TransactionAborted)
+    ));
+    ensure!(!pager.in_transaction());
+    ensure!(wal_records(&path)? == records);
+    ensure!(pager.wal().end() == wal_end);
+    ensure!(fs::read(&path)? == bytes);
+    ensure!((pager.page_count(), pager.free_page_count()) == (count, free));
+    ensure!(get(tree, &pager, b"early")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn abort_works_on_a_doomed_transaction() -> Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut pager = new_pager(&path)?;
+    let tree = BTree::create(&mut pager)?;
+    let records = wal_records(&path)?;
+    pager.begin_transaction()?;
+    ensure!(failing_write(&mut pager).is_err());
+    pager.abort_transaction()?;
+    ensure!(!pager.in_transaction());
+    ensure!(wal_records(&path)? == records);
+    tree.put(&mut pager, b"k", b"v")?;
+    ensure!(get(tree, &pager, b"k")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn nested_error_swallowed_by_the_statement_does_not_doom() -> Result<()> {
+    let (_dir, path) = temp_db()?;
+    let mut pager = new_pager(&path)?;
+    let tree = BTree::create(&mut pager)?;
+    pager.begin_transaction()?;
+    pager.atomic(|p| {
+        if failing_write(p).is_ok() {
+            return Err(PagerError::NoTransaction);
+        }
+        Ok::<(), PagerError>(())
+    })?;
+    tree.put(&mut pager, b"k", b"v")?;
+    pager.commit_transaction()?;
+    ensure!(get(tree, &pager, b"k")?.is_some());
+    Ok(())
+}
