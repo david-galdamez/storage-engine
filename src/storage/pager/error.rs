@@ -167,4 +167,14 @@ pub enum PagerError {
     /// [`Pager::atomic`](crate::storage::pager::disk::Pager::atomic).
     #[error("Cannot checkpoint inside an atomic operation")]
     OperationInProgress,
+
+    /// `begin_transaction` was called while an operation or a transaction is
+    /// already open. There is one transaction at a time (ADR 0015).
+    #[error("A transaction is already in progress")]
+    TransactionInProgress,
+
+    /// `commit_transaction` or `abort_transaction` was called with no
+    /// explicit transaction open.
+    #[error("No transaction in progress")]
+    NoTransaction,
 }

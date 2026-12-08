@@ -759,22 +759,87 @@ impl Pager {
             return f(self);
         }
 
+        self.begin_op(false);
+
+        match f(self) {
+            Ok(value) => {
+                self.commit_op()?;
+                Ok(value)
+            }
+            Err(e) => {
+                self.abort_op();
+                Err(e)
+            }
+        }
+    }
+
+    /// Starts an explicit transaction: every [`Pager::atomic`] call (and so
+    /// every B+Tree or catalog call) joins it, and nothing reaches the WAL
+    /// until [`Pager::commit_transaction`] writes one record with all the
+    /// changed pages (ADR 0015; _Database Internals_, Ch. 5, "Recovery").
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if an earlier commit failed.
+    /// - [`PagerError::TransactionInProgress`] if an operation or a
+    ///   transaction is already open.
+    pub fn begin_transaction(&mut self) -> Result<(), PagerError> {
+        self.check_poisoned()?;
+        if self.op.is_some() {
+            return Err(PagerError::TransactionInProgress);
+        }
+        self.begin_op(true);
+        Ok(())
+    }
+
+    /// Commits the open transaction as one WAL record, like the commit of an
+    /// atomic operation (see [`Pager::atomic`] for the failure modes). If the
+    /// record cannot be encoded the transaction is closed as an abort and
+    /// the pager stays usable.
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if an earlier commit failed.
+    /// - [`PagerError::NoTransaction`] if no explicit transaction is open.
+    /// - The commit errors of [`Pager::atomic`].
+    pub fn commit_transaction(&mut self) -> Result<(), PagerError> {
+        self.check_poisoned()?;
+        if !self.in_transaction() {
+            return Err(PagerError::NoTransaction);
+        }
+        self.commit_op()
+    }
+
+    /// Aborts the open transaction: drops its pages and restores the file
+    /// header. Nothing was written to the WAL or the database file (no-steal).
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if an earlier commit failed.
+    /// - [`PagerError::NoTransaction`] if no explicit transaction is open.
+    pub fn abort_transaction(&mut self) -> Result<(), PagerError> {
+        self.check_poisoned()?;
+        if !self.in_transaction() {
+            return Err(PagerError::NoTransaction);
+        }
+        self.abort_op();
+        Ok(())
+    }
+
+    /// Whether an explicit transaction is open.
+    #[must_use]
+    pub const fn in_transaction(&self) -> bool {
+        matches!(&self.op, Some(op) if op.explicit)
+    }
+
+    /// Opens the operation state shared by `atomic` and transactions.
+    fn begin_op(&mut self, explicit: bool) {
         self.op = Some(OpState {
             dirty: BTreeMap::new(),
             header_before: self.file_header,
             lsn: self.wal.next_lsn(),
+            explicit,
         });
-
-        match f(self) {
-            Ok(value) => {
-                self.commit()?;
-                Ok(value)
-            }
-            Err(e) => {
-                self.abort();
-                Err(e)
-            }
-        }
     }
 
     const fn check_poisoned(&self) -> Result<(), PagerError> {
@@ -786,14 +851,14 @@ impl Pager {
     }
 
     /// Drops the current operation and restores the in-memory header.
-    fn abort(&mut self) {
+    fn abort_op(&mut self) {
         if let Some(op) = self.op.take() {
             self.file_header = op.header_before;
         }
     }
 
     /// Makes the current operation durable (ADR 0006, D5).
-    fn commit(&mut self) -> Result<(), PagerError> {
+    fn commit_op(&mut self) -> Result<(), PagerError> {
         let Some(op) = self.op.take() else {
             return Ok(());
         };
@@ -901,12 +966,13 @@ fn verify(page: PageId, buffer: &[u8]) -> Result<(), PagerError> {
 }
 
 impl Drop for Pager {
-    /// Best-effort checkpoint, skipped when the pager is poisoned or an
-    /// operation is open. The error is ignored on purpose: a failed checkpoint
-    /// never truncates the WAL before the database file is synced, so the next
-    /// open recovers by replaying it.
+    /// Aborts an open operation or transaction, then runs a best-effort
+    /// checkpoint (skipped when the pager is poisoned). The error is ignored
+    /// on purpose: a failed checkpoint never truncates the WAL before the
+    /// database file is synced, so the next open recovers by replaying it.
     fn drop(&mut self) {
-        if !self.poisoned && self.op.is_none() {
+        self.abort_op();
+        if !self.poisoned {
             let _ = self.checkpoint_inner();
         }
     }

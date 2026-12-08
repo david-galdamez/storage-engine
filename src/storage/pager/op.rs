@@ -21,4 +21,6 @@ pub(super) struct OpState {
     pub(super) header_before: FileHeader,
     /// LSN stamped into every page of this operation: where its record goes.
     pub(super) lsn: u64,
+    /// Opened by `begin_transaction` (ADR 0015) instead of by `atomic`.
+    pub(super) explicit: bool,
 }

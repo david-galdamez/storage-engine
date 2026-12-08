@@ -121,7 +121,7 @@ Each step is one commit, in order. Each commit passes `cargo fmt --check`,
 | # | Step | Goal | Reading | Status |
 |---|---|---|---|---|
 | 0 | ADR and roadmap | ADR 0015 (proposed), this file | Ch. 5 Transaction Processing (intro, ACID) | In progress (this commit) |
-| 1 | Explicit pager transactions | `begin_transaction`, `commit_transaction`, `abort_transaction`, `in_transaction`; `atomic` on `begin_op` / `commit_op` / `abort_op`; refused `checkpoint`, `sync`, `set_pool_capacity` | Ch. 5 Recovery, Log Semantics | Pending |
+| 1 | Explicit pager transactions | `begin_transaction`, `commit_transaction`, `abort_transaction`, `in_transaction`; `atomic` on `begin_op` / `commit_op` / `abort_op`; refused `checkpoint`, `sync`, `set_pool_capacity` | Ch. 5 Recovery, Log Semantics | Done (uncommitted) |
 | 2 | Doom on failed statement | `OpState` gets `explicit`, `in_statement`, `writes`, `doomed`; `TransactionAborted` | Ch. 5 Concurrency Control | Pending |
 | 3 | `crash_model` transactions | `Txn { ops, commit }` in `tests/crash_model.rs` | Ch. 5 Recovery, ARIES | Pending |
 | 4 | Database API | `begin`, `commit`, `abort`, `in_transaction`, `transaction(closure)`; `assert_send::<Database>()`; `Drop` aborts then checkpoints | Ch. 5 Isolation Levels | Pending |
