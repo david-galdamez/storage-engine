@@ -83,10 +83,45 @@ pub enum Command {
     Indexes { model: String },
     /// Check the catalog and every model tree, and the page accounting
     Verify,
+    /// Start a transaction: writes stay uncommitted until `commit`
+    Begin,
+    /// Commit the open transaction as one durable operation
+    Commit,
+    /// Discard the open transaction and every write made in it
+    Abort,
     /// Write every logged operation to the database file and empty the WAL
     Checkpoint,
     /// Print the buffer pool counters
     Stats,
     /// Quit the REPL
     Exit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(word: &str) -> Result<Command, clap::Error> {
+        Cmd::try_parse_from([word]).map(|cmd| cmd.command)
+    }
+
+    #[test]
+    fn transaction_commands_parse() {
+        let parsed = ["begin", "commit", "abort"].map(|w| parse(w).ok());
+        assert!(matches!(
+            parsed,
+            [
+                Some(Command::Begin),
+                Some(Command::Commit),
+                Some(Command::Abort)
+            ]
+        ));
+    }
+
+    #[test]
+    fn transaction_commands_take_no_arguments() {
+        for word in ["begin", "commit", "abort"] {
+            assert!(Cmd::try_parse_from([word, "extra"]).is_err());
+        }
+    }
 }

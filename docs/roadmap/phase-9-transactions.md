@@ -127,7 +127,7 @@ Each step is one commit, in order. Each commit passes `cargo fmt --check`,
 | 4 | Database API | `begin`, `commit`, `abort`, `in_transaction`, `transaction(closure)`; `assert_send::<Database>()` | Ch. 5 Isolation Levels | Done |
 | 5 | Transaction crash tests | `tests/txn_crash.rs`, `tests/catalog_transactions.rs` | Ch. 5 Recovery | Done |
 | 6 | File lock | `File::try_lock` in `Pager::create` and `Pager::open` before recovery; `PagerError::Locked`; fix tests that open a path twice | Ch. 5 Locks | Done |
-| 7 | REPL | `begin`, `commit`, `abort`; `transaction aborted` at exit | — | Pending |
+| 7 | REPL | `begin`, `commit`, `abort`; `transaction aborted` at exit | — | Done |
 | 8 | Docs | ADR 0015 accepted; ADR 0006 amendment 3; ADR 0007 amendment 1; README roadmap row 9; CLAUDE.md sections 9 and 10 | — | Pending |
 
 ### Step 0: ADR and roadmap
@@ -204,7 +204,7 @@ Each step is one commit, in order. Each commit passes `cargo fmt --check`,
 
 - `begin`, `commit`, `abort`. At exit or EOF with an open transaction, the REPL
   prints `transaction aborted`.
-- Commit: `feat(repl): add transaction commands`
+- Commit: `feat(repl): add begin, commit and abort commands`
 
 ### Step 8: Docs
 
