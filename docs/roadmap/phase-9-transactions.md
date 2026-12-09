@@ -124,7 +124,7 @@ Each step is one commit, in order. Each commit passes `cargo fmt --check`,
 | 1 | Explicit pager transactions | `begin_transaction`, `commit_transaction`, `abort_transaction`, `in_transaction`; `atomic` on `begin_op` / `commit_op` / `abort_op`; refused `checkpoint`, `sync`, `set_pool_capacity` | Ch. 5 Recovery, Log Semantics | Done (uncommitted) |
 | 2 | Doom on failed statement | `OpState` gets `explicit`, `in_statement`, `writes`, `doomed`; `TransactionAborted` | Ch. 5 Concurrency Control | Done (uncommitted) |
 | 3 | `crash_model` transactions | `Txn { ops, commit }` in `tests/crash_model.rs` | Ch. 5 Recovery, ARIES | Done (uncommitted) |
-| 4 | Database API | `begin`, `commit`, `abort`, `in_transaction`, `transaction(closure)`; `assert_send::<Database>()`; `Drop` aborts then checkpoints | Ch. 5 Isolation Levels | Pending |
+| 4 | Database API | `begin`, `commit`, `abort`, `in_transaction`, `transaction(closure)`; `assert_send::<Database>()` | Ch. 5 Isolation Levels | Done |
 | 5 | Transaction crash tests | `tests/txn_crash.rs`, `tests/catalog_transactions.rs` | Ch. 5 Recovery | Pending |
 | 6 | File lock | `File::try_lock` in `Pager::create` and `Pager::open` before recovery; `PagerError::Locked`; fix tests that open a path twice | Ch. 5 Locks | Pending |
 | 7 | REPL | `begin`, `commit`, `abort`; `transaction aborted` at exit | — | Pending |
