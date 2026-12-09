@@ -3,7 +3,7 @@
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     os::unix::fs::FileExt,
     path::Path,
 };
@@ -99,12 +99,16 @@ impl Pager {
     ///   if a `-wal` file is already there: a stale log must never be replayed
     ///   into a new database, so it is refused before anything is created.
     /// - [`PagerError::Wal`] if creating the WAL fails.
+    ///
+    /// The new file is locked exclusively (see [`PagerError::Locked`]); it
+    /// cannot already be held by someone else because it did not exist.
     pub fn create(path: &Path, pager_option: PagerOptions) -> Result<Self, PagerError> {
         let wal_file = wal_path(path);
         if wal_file.try_exists()? {
             return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
         }
         let file = File::create_new(path)?;
+        lock_exclusive(&file)?;
         let sync_mode = SyncMode::Full;
 
         let file_header = FileHeader::new(pager_option.page_size);
@@ -144,8 +148,10 @@ impl Pager {
     ///
     /// # Errors
     ///
-    /// The checks run in this order, and the first one that fails is returned:
+    /// The file is locked exclusively first, before the WAL is touched. The
+    /// checks then run in this order, and the first one that fails is returned:
     ///
+    /// - [`PagerError::Locked`] if another pager or process holds the lock.
     /// - [`PagerError::Wal`] if the WAL header is corrupt or its page size
     ///   differs from the database's. Checked first, during recovery.
     /// - [`PagerError::Io`] if the file does not exist, cannot be opened for
@@ -161,6 +167,7 @@ impl Pager {
     ///   if the checksum of the whole page 0 is wrong.
     pub fn open(path: &Path) -> Result<Self, PagerError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
+        lock_exclusive(&file)?;
         let sync_mode = SyncMode::Full;
 
         // Recovery runs before the checks below: replay may repair a torn
@@ -1017,6 +1024,21 @@ fn stage_image(op: &mut OpState, id: PageId, image: &[u8]) {
         slot.extend_from_slice(image);
     } else {
         op.dirty.insert(id, image.to_vec());
+    }
+}
+
+/// Takes a non-blocking exclusive lock on the database file. The lock lives
+/// as long as the `File` does (closing it releases it), so there is no unlock.
+///
+/// shortcut: advisory on unix (only cooperating lockers are stopped, raw
+/// reads still work), mandatory on Windows (it would block raw reads of the
+/// file). See ADR 0015 (section 4) and the cross-platform open decision in
+/// CLAUDE.md.
+fn lock_exclusive(file: &File) -> Result<(), PagerError> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(PagerError::Locked),
+        Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
 

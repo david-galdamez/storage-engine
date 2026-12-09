@@ -88,6 +88,10 @@ pub enum PageError {
 /// Errors from the file-backed pager.
 #[derive(Debug, thiserror::Error)]
 pub enum PagerError {
+    /// The database file is locked by another pager or process (ADR 0015).
+    /// Nothing was changed: the WAL was not opened and recovery did not run.
+    #[error("The database is in use by another process or handle")]
+    Locked,
     /// An operating-system I/O error.
     #[error("Io error: {0}")]
     Io(#[from] std::io::Error),
