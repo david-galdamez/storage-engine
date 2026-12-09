@@ -190,7 +190,7 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | Document `_id`        | UUID                                                  |
 | Query language | JSON filters (MongoDB-style) over borrowed documents, planner over `_id` and secondary indexes, push executor; aggregations in Phase 10 (ADR 0012); `$set`/`$unset`/`$inc` rebuild-on-write, one atomic per multi-document write (ADR 0013) |
 | Indexes | Index descriptors inside the model descriptor, one B+Tree per index with key `enc(fields) ++ _id` and empty value; order-preserving encoding equal to `order::compare`; single-field, compound, unique (prefix probe); maintained in the same atomic operation as the document; arrays rejected; planner picks index scans; REPL `create-index`, `drop-index`, `indexes` (ADR 0014) |
-| Transactions          | ACID, multi-document                                  |
+| Transactions | ACID, multi-document. Serializable through a database-level exclusive lock: `&mut Database` in process and `File::try_lock` on the database file across processes (`PagerError::Locked`); one `PageImages` WAL record per transaction, written at commit; a failed statement that staged a page dooms the transaction (`TransactionAborted`); DDL inside transactions; MVCC readers deferred until after Phase 11 (ADR 0015) |
 | Networking            | Async `tokio`, custom binary protocol                 |
 | Binaries              | Separate server and client (the REPL is temporary)    |
 | Vectors               | Dedicated vector tables (future)                      |
@@ -199,16 +199,17 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
 | Free pages | LIFO linked free list through the free pages (ADR 0003) |
 | Compaction | Live cells copied to a scratch buffer, then rewritten in logical order (ADR 0004) |
 | B+Tree node format | Leaf/internal/overflow page types over the slotted layout, stable root page id, right leaf links only, whole values in overflow chains, file header v2 with `catalog_root` (ADR 0005) |
-| WAL and recovery | Separate `<db>-wal` file, one record of full page images per operation (`Pager::atomic`; B+Tree `create`/`put`/`delete` are one operation each), redo only, no-steal/no-force, `lsn = base_lsn + WAL offset`, checkpoint past 4 MiB, on `sync()`, after recovery and on drop (ADR 0006, ADR 0005 amendment 5) |
+| WAL and recovery | Separate `<db>-wal` file, one record of full page images per operation or per transaction (`Pager::atomic`; B+Tree `create`/`put`/`delete` are one operation each; ADR 0015), redo only, no-steal/no-force, `lsn = base_lsn + WAL offset`, checkpoint past 4 MiB, on `sync()`, after recovery and on drop (ADR 0006, ADR 0005 amendment 5) |
 | REPL storage | REPL data in a database file (`repl.db` by default) with the catalog at page 1; models are found by name (`create-model`, `drop-model`, `insert`, `replace` takes an id, `find`, `delete`, `scan`); `set`/`get` removed; in-memory store removed; writes are durable through the WAL (no checkpoint per write), `checkpoint` command, recovery reported on open, a `-wal` without its database is refused (`StaleWal`) |
-| Buffer pool | CLOCK page cache inside the pager, 1024 frames by default (`set_pool_capacity`, 0 = no cache), copy-out reads, committed pages written back on eviction or checkpoint, uncommitted pages stay in the op map (no-steal), `RefCell` until Phase 9 (ADR 0007) |
+| Buffer pool | CLOCK page cache inside the pager, 1024 frames by default (`set_pool_capacity`, 0 = no cache), copy-out reads, committed pages written back on eviction or checkpoint, uncommitted pages stay in the op map (no-steal), `RefCell` until MVCC readers (ADR 0007, amendment 1) |
 | Document format | Version byte + container (u32 len, u32 count, 15-byte entries, key area, value area), keys sorted, LE except UUID, 10 types, 16 MiB / depth 100 limits, eager parse then borrowed reads; `_id` UUID v7 as the 16-byte B+Tree key and inside the document (ADR 0008) |
 | JSON input | serde_json streaming visitor into DocumentBuilder, no tree; extended JSON ($uuid/$date/$binary/$float) is an opt-in mode for queries and REPL insert/replace, catalog stays plain; hand-written output (ADR 0009, amendment 1) |
 | Platforms | Target: Linux, macOS and Windows. Today the code is unix-only (`std::os::unix::fs::FileExt` in the pager and WAL; CI runs on Ubuntu only). New code must not add platform-specific code without a `shortcut:` comment and an entry in the cross-platform open decision below |
 
 ## 10. Open decisions
 
-- Concurrency control: MVCC vs. locking (page-level or collection-level).
+- Concurrency control: MVCC readers (SQLite-WAL or LMDB style) after Phase 11.
+  Phase 9 uses one database-level exclusive lock (ADR 0015).
 - Project name and license.
 - Cross-platform port: how to abstract positional file I/O (`read_exact_at`/
   `write_all_at` vs. Windows `seek_read`/`seek_write`), durable fsync on macOS
@@ -216,3 +217,7 @@ ADRs are required for: owned data instead of references (5.1), any `unsafe`
   macOS and Windows to CI. Known unix-only code: `src/storage/pager/disk.rs`,
   `src/storage/wal/log.rs`, `src/storage/wal/recovery.rs`, and the tests
   `tests/pager_disk.rs` and `tests/pager_freelist.rs`.
+  File lock: `File::try_lock` in `lock_exclusive` (`src/storage/pager/disk.rs`)
+  is advisory on unix and mandatory on Windows, where other handles cannot
+  read or write the locked file, so a backup tool cannot read the database
+  while the engine has it open. The Windows port must keep this lock.

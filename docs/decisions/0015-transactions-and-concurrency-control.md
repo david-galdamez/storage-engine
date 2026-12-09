@@ -1,6 +1,6 @@
 # 0015. Transactions and concurrency control
 
-- Status: proposed
+- Status: accepted (Phase 9, step 8, 2026-12-09)
 - Date: 2026-12-08
 
 ## Context
@@ -287,3 +287,30 @@ no extra decision.
   locks, savepoints, steal and undo, chunked `drop_model` and `create_index`,
   group commit, `max_transaction_pages`, a RAII guard, timeouts and
   transactions on the `StorageEngine` trait.
+
+## Amendments
+
+Recorded at step 8 (2026-12-09), from the code as built. The decisions above
+stand. These notes record where the implementation differs from the plan.
+
+### Amendment 1: implementation notes (Phase 9)
+
+- A read on a doomed transaction through the B+Tree arrives as
+  `CatalogError::Engine(BTreeError::Pager(PagerError::TransactionAborted))`,
+  not as a bare `PagerError`, because the B+Tree wraps pager errors. The
+  behaviour is the one the decisions describe (reads, writes and `commit`
+  return `TransactionAborted`). Callers that match on the error must unwrap
+  the layers.
+- `Pager::create` on a path whose `<db>-wal` already exists returns
+  `Io(AlreadyExists)` before the file lock is taken (ADR 0006 amendment 1).
+  A refused create therefore never reports `Locked`.
+- The optional commit-time check `op.lsn == wal.next_lsn()` was not added.
+  The LSN invariant is kept by construction (a failed append leaves the WAL
+  tail unchanged), and the transaction crash tests cover it. A cheap
+  assertion can be added later if a bug needs it.
+- The REPL maps a refused lock to `ReplError::InUse(PathBuf)`, so the user
+  sees which database is in use. Other catalog errors are reported as before.
+- The file lock is taken through `File::try_lock` in `lock_exclusive`
+  (`src/storage/pager/disk.rs`). `WouldBlock` becomes `PagerError::Locked`,
+  and any other error stays an I/O error. The lock is advisory on unix and
+  mandatory on Windows (CLAUDE.md section 10).

@@ -8,14 +8,15 @@ full document database: MongoDB-style JSON-like documents, collections with
 validation, secondary indexes, ACID transactions, a binary TCP protocol, and
 eventually vector tables for similarity search.
 
-> **Status:** Phases 0 to 8 are done: an on-disk pager with a buffer pool, a
+> **Status:** Phases 0 to 9 are done: an on-disk pager with a buffer pool, a
 > persistent B+Tree behind a `StorageEngine` trait, a write-ahead log that makes
 > every B+Tree operation atomic and durable across crashes, a binary document
 > format with a UUID v7 `_id` and JSON input and output, a catalog of models with
 > per-model validation schemas, JSON filters and projections, partial updates
-> with `delete_many`, and secondary indexes (single-field, compound and unique,
-> with index scans in queries), tested through a REPL. Nothing here is
-> production-ready. The project has no final name yet.
+> with `delete_many`, secondary indexes (single-field, compound and unique,
+> with index scans in queries), and multi-document ACID transactions, tested
+> through a REPL. Nothing here is production-ready. The project has no final
+> name yet.
 
 ---
 
@@ -144,6 +145,50 @@ $ insert users {"name":"Bob","age":"old"}
 Catalog error: Document does not match the schema at 'age': type does not match
 ```
 
+### Transactions
+
+A transaction groups reads, writes and DDL (`create-model`, `drop-model`,
+`create-index`, `drop-index`) into one unit. Either all of it is committed, or
+none of it is, even after a crash. In the REPL:
+
+```
+$ begin
+OK
+$ insert users {"name":"Ada","age":36}
+<uuid>
+$ create-index users by_age '["age"]'
+OK
+$ commit
+OK
+```
+
+`abort` drops every change of the open transaction. The Rust API has
+`Database::{begin, commit, abort, in_transaction}` and `transaction(closure)`,
+which commits on `Ok` and aborts on `Err`.
+
+- **Isolation.** Transactions are serializable by serial execution: one
+  transaction runs at a time, under a database-level exclusive lock. Readers
+  do not run beside a writer yet. Snapshot readers come with MVCC, after
+  Phase 11.
+- **Commit.** A commit writes one WAL record with every page the transaction
+  changed. Nothing reaches the database file before the commit (no-steal), and
+  `begin` and `abort` write nothing.
+- **Failed statements.** A statement that fails after it has written a page
+  dooms the transaction. Later reads, writes and `commit` return
+  `TransactionAborted`, and `commit` closes the transaction as an abort. A
+  statement that fails before any write (a validation error, `NotFound`) leaves
+  the transaction usable. There are no savepoints, so the caller aborts and
+  retries.
+- **Limits.** `checkpoint`, `sync` and `set_pool_capacity` are refused while a
+  transaction is open. The transaction lives in memory until commit, and one
+  commit record is limited to about 4 GiB.
+- **Exit.** If the REPL exits or reaches end of input with a transaction open,
+  it prints `transaction aborted`. Dropping a database aborts an open
+  transaction before its checkpoint.
+- **File lock.** The database file is locked while it is open. A second process
+  that opens the same file gets an error that says it is in use. The lock is
+  advisory on unix and mandatory on Windows.
+
 ## Architecture
 
 ```
@@ -185,7 +230,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 6     | Databases, models (collections), catalog and per-model validation         | Done        |
 | 7     | [Query engine: JSON filters, projections and partial updates](docs/roadmap/phase-7-query.md) | Done        |
 | 8     | [Secondary indexes: single-field, compound, unique, index scans](docs/roadmap/phase-8-indexes.md) | Done        |
-| 9     | ACID transactions (concurrency control: MVCC vs. locking, to be decided)  | Planned     |
+| 9     | [ACID transactions: multi-document, serializable, one database-level lock](docs/roadmap/phase-9-transactions.md) | Done        |
 | 10    | Aggregation pipeline                                                      | Planned     |
 | 11    | Async TCP server (tokio), binary wire protocol, separate client binary    | Planned     |
 | 12    | Vector tables with an approximate nearest-neighbor index (e.g. HNSW)      | Future      |
@@ -222,6 +267,9 @@ $ explain <model> <filter>
 $ create-index <model> <name> <json-array-of-paths> [unique]
 $ drop-index <model> <name>
 $ indexes <model>
+$ begin
+$ commit
+$ abort
 $ verify
 $ checkpoint
 $ stats

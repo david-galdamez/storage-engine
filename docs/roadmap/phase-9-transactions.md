@@ -1,7 +1,11 @@
 # Phase 9: Transactions
 
-Status: in progress. Step 0 (this file and ADR 0015) is the only step written.
-ADR 0015 is proposed and becomes accepted at step 8.
+Status: done. All steps are closed on `feat/transactions`, and ADR 0015 is
+accepted (step 8). Serializable transactions with `begin`, `commit` and `abort`
+in the API and the REPL, a database-level lock across processes, and the doom
+rule for a failed statement are in place. The implementation notes in ADR 0015
+amendment 1 record the details fixed at close. The optional commit-time LSN
+check was not added.
 
 Goal: ACID, multi-document transactions. A caller opens a transaction, runs
 reads, writes and DDL (`create_model`, `drop_model`, `create_index`,
@@ -24,11 +28,11 @@ Related decisions:
   (transactions and concurrency control): the lock, the doom rule, the API and
   the WAL shape.
 - [ADR 0006](../decisions/0006-wal-and-recovery.md) (WAL and recovery): one
-  record per operation, redo only, no-steal and no-force. Amendment 3 is
-  written at step 8.
+  record per operation or per transaction, redo only, no-steal and no-force.
+  Amendment 3 (explicit transactions) records the step 8 close.
 - [ADR 0007](../decisions/0007-buffer-pool.md) (buffer pool): uncommitted
-  pages stay in the op map, and the `RefCell` design. Amendment 1 is written
-  at step 8.
+  pages stay in the op map, and the `RefCell` design. Amendment 1 records the
+  MVCC follow-up for the `RefCell` design.
 - [ADR 0014](../decisions/0014-secondary-indexes.md) (secondary indexes):
   `create_index` and `drop_model` are single atomic operations that now join a
   transaction.
@@ -120,15 +124,15 @@ Each step is one commit, in order. Each commit passes `cargo fmt --check`,
 
 | # | Step | Goal | Reading | Status |
 |---|---|---|---|---|
-| 0 | ADR and roadmap | ADR 0015 (proposed), this file | Ch. 5 Transaction Processing (intro, ACID) | In progress (this commit) |
-| 1 | Explicit pager transactions | `begin_transaction`, `commit_transaction`, `abort_transaction`, `in_transaction`; `atomic` on `begin_op` / `commit_op` / `abort_op`; refused `checkpoint`, `sync`, `set_pool_capacity` | Ch. 5 Recovery, Log Semantics | Done (uncommitted) |
-| 2 | Doom on failed statement | `OpState` gets `explicit`, `in_statement`, `writes`, `doomed`; `TransactionAborted` | Ch. 5 Concurrency Control | Done (uncommitted) |
-| 3 | `crash_model` transactions | `Txn { ops, commit }` in `tests/crash_model.rs` | Ch. 5 Recovery, ARIES | Done (uncommitted) |
-| 4 | Database API | `begin`, `commit`, `abort`, `in_transaction`, `transaction(closure)`; `assert_send::<Database>()` | Ch. 5 Isolation Levels | Done |
-| 5 | Transaction crash tests | `tests/txn_crash.rs`, `tests/catalog_transactions.rs` | Ch. 5 Recovery | Done |
-| 6 | File lock | `File::try_lock` in `Pager::create` and `Pager::open` before recovery; `PagerError::Locked`; fix tests that open a path twice | Ch. 5 Locks | Done |
-| 7 | REPL | `begin`, `commit`, `abort`; `transaction aborted` at exit | — | Done |
-| 8 | Docs | ADR 0015 accepted; ADR 0006 amendment 3; ADR 0007 amendment 1; README roadmap row 9; CLAUDE.md sections 9 and 10 | — | Pending |
+| 0 | ADR and roadmap | ADR 0015 (proposed), this file | Ch. 5 Transaction Processing (intro, ACID) | Done (`ecf0f08` docs: add phase 9 plan and ADR 0015) |
+| 1 | Explicit pager transactions | `begin_transaction`, `commit_transaction`, `abort_transaction`, `in_transaction`; `atomic` on `begin_op` / `commit_op` / `abort_op`; refused `checkpoint`, `sync`, `set_pool_capacity` | Ch. 5 Recovery, Log Semantics | Done (`20718e9` feat(pager): add explicit multi-operation transactions) |
+| 2 | Doom on failed statement | `OpState` gets `explicit`, `in_statement`, `writes`, `doomed`; `TransactionAborted` | Ch. 5 Concurrency Control | Done (`c8df782` feat(pager): abort transactions after a failed statement) |
+| 3 | `crash_model` transactions | `Txn { ops, commit }` in `tests/crash_model.rs` | Ch. 5 Recovery, ARIES | Done (`7f16e57` test(wal): cover multi-operation transactions in the crash model) |
+| 4 | Database API | `begin`, `commit`, `abort`, `in_transaction`, `transaction(closure)`; `assert_send::<Database>()` | Ch. 5 Isolation Levels | Done (`9998f84` feat(catalog): add multi-document transactions) |
+| 5 | Transaction crash tests | `tests/txn_crash.rs`, `tests/catalog_transactions.rs` | Ch. 5 Recovery | Done (`8f12470` test(catalog): add crash tests for transactions) |
+| 6 | File lock | `File::try_lock` in `Pager::create` and `Pager::open` before recovery; `PagerError::Locked`; fix tests that open a path twice | Ch. 5 Locks | Done (`4959868` feat(pager): lock the database file against other processes) |
+| 7 | REPL | `begin`, `commit`, `abort`; `transaction aborted` at exit | — | Done (`0002fae` feat(repl): add begin, commit and abort commands) |
+| 8 | Docs | ADR 0015 accepted; ADR 0006 amendment 3; ADR 0007 amendment 1; README roadmap row 9; CLAUDE.md sections 9 and 10 | — | Done (this commit: docs: close phase 9 transactions) |
 
 ### Step 0: ADR and roadmap
 
