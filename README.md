@@ -231,7 +231,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 7     | [Query engine: JSON filters, projections and partial updates](docs/roadmap/phase-7-query.md) | Done        |
 | 8     | [Secondary indexes: single-field, compound, unique, index scans](docs/roadmap/phase-8-indexes.md) | Done        |
 | 9     | [ACID transactions: multi-document, serializable, one database-level lock](docs/roadmap/phase-9-transactions.md) | Done        |
-| 10    | Aggregation pipeline                                                      | Planned     |
+| 10    | [Aggregation pipeline: $match, $project, $sort, $skip, $limit, $count, $group](docs/roadmap/phase-10-aggregation.md) | In progress |
 | 11    | Async TCP server (tokio), binary wire protocol, separate client binary    | Planned     |
 | 12    | Vector tables with an approximate nearest-neighbor index (e.g. HNSW)      | Future      |
 
