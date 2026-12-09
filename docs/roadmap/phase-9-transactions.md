@@ -125,7 +125,7 @@ Each step is one commit, in order. Each commit passes `cargo fmt --check`,
 | 2 | Doom on failed statement | `OpState` gets `explicit`, `in_statement`, `writes`, `doomed`; `TransactionAborted` | Ch. 5 Concurrency Control | Done (uncommitted) |
 | 3 | `crash_model` transactions | `Txn { ops, commit }` in `tests/crash_model.rs` | Ch. 5 Recovery, ARIES | Done (uncommitted) |
 | 4 | Database API | `begin`, `commit`, `abort`, `in_transaction`, `transaction(closure)`; `assert_send::<Database>()` | Ch. 5 Isolation Levels | Done |
-| 5 | Transaction crash tests | `tests/txn_crash.rs`, `tests/catalog_transactions.rs` | Ch. 5 Recovery | Pending |
+| 5 | Transaction crash tests | `tests/txn_crash.rs`, `tests/catalog_transactions.rs` | Ch. 5 Recovery | Done |
 | 6 | File lock | `File::try_lock` in `Pager::create` and `Pager::open` before recovery; `PagerError::Locked`; fix tests that open a path twice | Ch. 5 Locks | Pending |
 | 7 | REPL | `begin`, `commit`, `abort`; `transaction aborted` at exit | — | Pending |
 | 8 | Docs | ADR 0015 accepted; ADR 0006 amendment 3; ADR 0007 amendment 1; README roadmap row 9; CLAUDE.md sections 9 and 10 | — | Pending |
@@ -185,11 +185,11 @@ Each step is one commit, in order. Each commit passes `cargo fmt --check`,
 
 ### Step 5: Transaction crash tests
 
-- `tests/txn_crash.rs`: crash before the commit record, during it, and after
-  it and before the checkpoint.
-- `tests/catalog_transactions.rs`: models, indexes and DDL inside
-  transactions, `verify` after recovery.
-- Commit: `test(catalog): add transaction crash and catalog tests`
+- `tests/txn_crash.rs`: committed, aborted, doomed and DDL transactions; the
+  WAL is cut at every record end, end + 1 and mid-record, and recovery must
+  equal the snapshot of the last complete record.
+  (`tests/catalog_transactions.rs` came with step 4.)
+- Commit: `test(catalog): add crash tests for transactions`
 
 ### Step 6: File lock
 
