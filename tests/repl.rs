@@ -323,7 +323,11 @@ fn spawn_until(
     db: &std::path::Path,
     input: &[u8],
     until: &str,
-) -> anyhow::Result<(std::process::Child, std::process::ChildStdin, String)> {
+) -> anyhow::Result<(
+    std::process::Child,
+    std::process::ChildStdin,
+    std::process::ChildStdout,
+)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
         .arg(db)
         .stdin(Stdio::piped())
@@ -346,7 +350,9 @@ fn spawn_until(
         anyhow::ensure!(n != 0, "repl closed stdout early: {seen:?}");
         seen.push_str(&String::from_utf8_lossy(chunk.get(..n).unwrap_or_default()));
     }
-    Ok((child, stdin, seen))
+    // The caller keeps `stdout` open: dropping it would make the REPL's next
+    // write fail with a broken pipe and the process could exit early.
+    Ok((child, stdin, stdout))
 }
 
 #[test]
@@ -380,7 +386,8 @@ fn killed_inside_a_transaction_loses_it() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("repl.db");
     run_repl(&db, "create-model m\nexit\n")?;
-    let (mut child, stdin, _) = spawn_until(&db, b"begin\ninsert m {\"a\":1}\ncount m\n", "1\n")?;
+    let (mut child, stdin, _stdout) =
+        spawn_until(&db, b"begin\ninsert m {\"a\":1}\ncount m\n", "1\n")?;
     child.kill()?;
     child.wait()?;
     drop(stdin);
@@ -394,7 +401,7 @@ fn killed_after_commit_keeps_the_transaction() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("repl.db");
     run_repl(&db, "create-model m\nexit\n")?;
-    let (mut child, stdin, _) =
+    let (mut child, stdin, _stdout) =
         spawn_until(&db, b"begin\ninsert m {\"a\":1}\ncommit\ncount m\n", "1\n")?;
     child.kill()?;
     child.wait()?;
@@ -463,7 +470,7 @@ fn exit_with_open_transaction_prints_aborted() -> anyhow::Result<()> {
 fn second_repl_reports_database_in_use() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("repl.db");
-    let (mut first, stdin, _) = spawn_until(&db, b"create-model m\n", "OK\n")?;
+    let (mut first, stdin, _stdout) = spawn_until(&db, b"create-model m\n", "OK\n")?;
     let mut second = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
         .arg(&db)
         .stdin(Stdio::null())
