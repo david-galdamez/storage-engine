@@ -42,14 +42,52 @@ pub enum ReplError {
     Document(#[from] DocumentError),
     #[error("Query error: {0}")]
     Query(#[from] QueryError),
+    #[error("database is in use by another process: {}", .0.display())]
+    InUse(PathBuf),
     #[error("found {wal} without {db}: remove it to start a new database", wal = .wal.display(), db = .db.display())]
     StaleWal { db: PathBuf, wal: PathBuf },
 }
 
 type ReplResult<T> = Result<T, ReplError>;
 
+/// Whether `error` is the pager's lock refusal, however it is wrapped.
+const fn is_locked(error: &CatalogError) -> bool {
+    matches!(error, CatalogError::Pager(PagerError::Locked))
+}
+
+/// Whether `error` says the open transaction is doomed, however it is wrapped:
+/// directly from the pager (commit) or through the B+Tree (reads and writes).
+const fn is_doomed(error: &ReplError) -> bool {
+    const fn pager(e: &PagerError) -> bool {
+        matches!(e, PagerError::TransactionAborted)
+    }
+    const fn engine(e: &BTreeError) -> bool {
+        matches!(e, BTreeError::Pager(p) if pager(p))
+    }
+    const fn catalog(e: &CatalogError) -> bool {
+        match e {
+            CatalogError::Pager(p) => pager(p),
+            CatalogError::Engine(b) => engine(b),
+            _ => false,
+        }
+    }
+    match error {
+        ReplError::Pager(p) | ReplError::Query(QueryError::Pager(p)) => pager(p),
+        ReplError::Engine(b) | ReplError::Query(QueryError::Engine(b)) => engine(b),
+        ReplError::Catalog(c) | ReplError::Query(QueryError::Catalog(c)) => catalog(c),
+        _ => false,
+    }
+}
+
 /// Opens the database at `path`, creating it if it does not exist.
 fn open_or_create(path: &Path) -> ReplResult<Database> {
+    open_or_create_inner(path).map_err(|e| match e {
+        ReplError::Catalog(ref c) if is_locked(c) => ReplError::InUse(path.to_path_buf()),
+        e => e,
+    })
+}
+
+fn open_or_create_inner(path: &Path) -> ReplResult<Database> {
     match Database::open(path) {
         Ok(db) => Ok(db),
         Err(CatalogError::Pager(PagerError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -119,9 +157,18 @@ pub fn run(path: &Path) -> ReplResult<()> {
             Err(ReplError::Parse(err)) => err.print()?,
             Err(err) => {
                 writeln!(out, "{err}")?;
+                if is_doomed(&err) {
+                    writeln!(out, "the transaction is doomed: run `abort`")?;
+                }
                 out.flush()?;
             }
         }
+    }
+    if db.in_transaction() {
+        // Dropping the pager aborts the transaction; nothing reached the WAL.
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "transaction aborted")?;
+        out.flush()?;
     }
     Ok(())
 }
@@ -359,24 +406,8 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
         }
         commands::Command::Insert { model, json } => insert(&model, &json, db, out)?,
         commands::Command::Replace { model, id, json } => replace(&model, &id, &json, db, out)?,
-        commands::Command::Find { model, id } => {
-            let id: Uuid = id.parse()?;
-            let mut buf = Vec::new();
-            if db.find(&model, id, &mut buf)? {
-                writeln!(out, "{}", DocumentRef::parse(&buf)?)?;
-            } else {
-                writeln!(out, "(nil)")?;
-            }
-        }
-        commands::Command::Delete { model, id } => {
-            let id: Uuid = id.parse()?;
-            let message = if db.delete(&model, id)? {
-                "(deleted)"
-            } else {
-                "(not found)"
-            };
-            writeln!(out, "{message}")?;
-        }
+        commands::Command::Find { model, id } => find(&model, &id, db, out)?,
+        commands::Command::Delete { model, id } => delete(&model, &id, db, out)?,
         commands::Command::Scan { model } => scan(&model, db, out)?,
         commands::Command::Query { model, args } => {
             let (json, words) = leading_json(&args);
@@ -425,6 +456,9 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
         cmd @ (commands::Command::CreateIndex { .. }
         | commands::Command::DropIndex { .. }
         | commands::Command::Indexes { .. }) => index_command(cmd, db, out)?,
+        cmd @ (commands::Command::Begin | commands::Command::Commit | commands::Command::Abort) => {
+            transaction_command(&cmd, db, out)?;
+        }
         commands::Command::Verify => verify(db, out)?,
         commands::Command::Checkpoint => checkpoint(db, out)?,
         commands::Command::Stats => stats(db, out)?,
@@ -434,6 +468,46 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
     }
 
     Ok(false)
+}
+
+/// Prints the document `id` of `model`, or `(nil)`.
+fn find(model: &str, id: &str, db: &Database, out: &mut impl Write) -> ReplResult<()> {
+    let id: Uuid = id.parse()?;
+    let mut buf = Vec::new();
+    if db.find(model, id, &mut buf)? {
+        writeln!(out, "{}", DocumentRef::parse(&buf)?)?;
+    } else {
+        writeln!(out, "(nil)")?;
+    }
+    Ok(())
+}
+
+/// Removes the document `id` of `model` and says whether it existed.
+fn delete(model: &str, id: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<()> {
+    let id: Uuid = id.parse()?;
+    let message = if db.delete(model, id)? {
+        "(deleted)"
+    } else {
+        "(not found)"
+    };
+    writeln!(out, "{message}")?;
+    Ok(())
+}
+
+/// Runs `begin`, `commit` or `abort`.
+fn transaction_command(
+    command: &commands::Command,
+    db: &mut Database,
+    out: &mut impl Write,
+) -> ReplResult<()> {
+    match command {
+        commands::Command::Begin => db.begin()?,
+        commands::Command::Commit => db.commit()?,
+        commands::Command::Abort => db.abort()?,
+        _ => return Err(ReplError::Input(String::from("not a transaction command"))),
+    }
+    writeln!(out, "OK")?;
+    Ok(())
 }
 
 /// Runs `create-index`, `drop-index` or `indexes`.
@@ -1306,6 +1380,101 @@ mod tests {
         )?;
         let message = result.err().map_or_else(String::new, |e| e.to_string());
         check_eq(&message.contains("start a new file"), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn begin_commit_abort_print_ok() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        check_eq(&run_line("begin", &mut db)?.1, &"OK\n")?;
+        check_eq(&db.in_transaction(), &true)?;
+        check_eq(&run_line("commit", &mut db)?.1, &"OK\n")?;
+        run_line("begin", &mut db)?;
+        check_eq(&run_line("abort", &mut db)?.1, &"OK\n")?;
+        check_eq(&db.in_transaction(), &false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_state_errors() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        for line in ["commit", "abort"] {
+            let r = run_line(line, &mut db);
+            check_eq(
+                &is_err(&r, |e| {
+                    matches!(
+                        e,
+                        ReplError::Catalog(CatalogError::Pager(PagerError::NoTransaction))
+                    )
+                }),
+                &true,
+            )?;
+        }
+        run_line("begin", &mut db)?;
+        let r = run_line("begin", &mut db);
+        check_eq(
+            &is_err(&r, |e| {
+                matches!(
+                    e,
+                    ReplError::Catalog(CatalogError::Pager(PagerError::TransactionInProgress))
+                )
+            }),
+            &true,
+        )?;
+        // A refused command is an error and the transaction stays open.
+        let r = run_line("checkpoint", &mut db);
+        check_eq(&r.is_err(), &true)?;
+        check_eq(&db.in_transaction(), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn abort_discards_and_commit_keeps() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model m", &mut db)?;
+        run_line("begin", &mut db)?;
+        run_line("insert m '{\"a\":1}'", &mut db)?;
+        run_line("abort", &mut db)?;
+        check_eq(&run_line("count m", &mut db)?.1, &"0\n")?;
+        run_line("begin", &mut db)?;
+        run_line("insert m '{\"a\":1}'", &mut db)?;
+        run_line("commit", &mut db)?;
+        check_eq(&run_line("count m", &mut db)?.1, &"1\n")?;
+        Ok(())
+    }
+
+    #[test]
+    fn doomed_errors_are_detected_in_both_wrappings() -> ReplResult<()> {
+        let (_dir, mut db) = open_temp()?;
+        run_line("create-model u", &mut db)?;
+        run_line("create-index u by_a '[\"a\"]' unique", &mut db)?;
+        run_line("insert u '{\"a\":1}'", &mut db)?;
+        run_line("begin", &mut db)?;
+        run_line("insert u '{\"a\":2}'", &mut db)?;
+        let r = run_line("insert u '{\"a\":1}'", &mut db);
+        check_eq(&is_err(&r, |e| !is_doomed(e)), &true)?;
+        // Reads go through the B+Tree: wrapped in `Engine`.
+        let r = run_line("count u", &mut db);
+        check_eq(&is_err(&r, is_doomed), &true)?;
+        let r = run_line("find u 00000000-0000-7000-8000-000000000000", &mut db);
+        check_eq(&is_err(&r, is_doomed), &true)?;
+        // Commit of a doomed transaction: wrapped directly in `Pager`.
+        let r = run_line("commit", &mut db);
+        check_eq(&is_err(&r, is_doomed), &true)?;
+        check_eq(&db.in_transaction(), &false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn second_open_reports_in_use() -> ReplResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("t.db");
+        let _db = open_or_create(&path)?;
+        let r = open_or_create(&path);
+        check_eq(&is_err(&r, |e| matches!(e, ReplError::InUse(_))), &true)?;
+        let message = r.err().map_or_else(String::new, |e| e.to_string());
+        check_eq(&message.contains("in use by another process"), &true)?;
         Ok(())
     }
 }

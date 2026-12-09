@@ -316,3 +316,174 @@ fn indexes_persist_across_reopen() -> anyhow::Result<()> {
     anyhow::ensure!(out.contains("OK height="), "verify failed: {out:?}");
     Ok(())
 }
+
+/// Starts the REPL, sends `input` and waits until `until` shows in its output.
+/// Returns the child (still running) and what it printed.
+fn spawn_until(
+    db: &std::path::Path,
+    input: &[u8],
+    until: &str,
+) -> anyhow::Result<(std::process::Child, std::process::ChildStdin, String)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
+        .arg(db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdin"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+    stdin.write_all(input)?;
+    stdin.flush()?;
+    let mut seen = String::new();
+    let mut chunk = [0u8; 256];
+    while !seen.contains(until) {
+        let n = stdout.read(&mut chunk)?;
+        anyhow::ensure!(n != 0, "repl closed stdout early: {seen:?}");
+        seen.push_str(&String::from_utf8_lossy(chunk.get(..n).unwrap_or_default()));
+    }
+    Ok((child, stdin, seen))
+}
+
+#[test]
+fn committed_transaction_survives_restart() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    run_repl(
+        &db,
+        "create-model m\nbegin\ninsert m {\"a\":1}\ninsert m {\"a\":2}\ncommit\nexit\n",
+    )?;
+    let out = run_repl(&db, "count m\n")?;
+    anyhow::ensure!(out.contains("2\n"), "unexpected output: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn aborted_transaction_leaves_nothing() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    run_repl(
+        &db,
+        "create-model m\nbegin\ninsert m {\"a\":1}\nabort\nexit\n",
+    )?;
+    let out = run_repl(&db, "count m\n")?;
+    anyhow::ensure!(out.contains("0\n"), "unexpected output: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn killed_inside_a_transaction_loses_it() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    run_repl(&db, "create-model m\nexit\n")?;
+    let (mut child, stdin, _) = spawn_until(&db, b"begin\ninsert m {\"a\":1}\ncount m\n", "1\n")?;
+    child.kill()?;
+    child.wait()?;
+    drop(stdin);
+    let out = run_repl(&db, "count m\n")?;
+    anyhow::ensure!(out.contains("0\n"), "transaction leaked: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn killed_after_commit_keeps_the_transaction() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    run_repl(&db, "create-model m\nexit\n")?;
+    let (mut child, stdin, _) =
+        spawn_until(&db, b"begin\ninsert m {\"a\":1}\ncommit\ncount m\n", "1\n")?;
+    child.kill()?;
+    child.wait()?;
+    drop(stdin);
+    let out = run_repl(&db, "scan m\n")?;
+    anyhow::ensure!(out.contains("\"a\":1"), "commit lost: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn checkpoint_in_a_transaction_is_an_error_line() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let out = run_repl(
+        &db,
+        "create-model m\nbegin\nbegin\ncheckpoint\ninsert m {\"a\":1}\ncommit\ncommit\ncount m\n",
+    )?;
+    anyhow::ensure!(out.contains("Pager error"), "no error lines: {out:?}");
+    anyhow::ensure!(
+        out.matches("Catalog error").count() >= 2,
+        "begin twice and commit twice should both fail: {out:?}"
+    );
+    anyhow::ensure!(out.ends_with("1\n$ "), "repl did not go on: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn doomed_transaction_hints_abort() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let out = run_repl(
+        &db,
+        "create-model m\ncreate-index m u '[\"a\"]' unique\ninsert m {\"a\":1}\n\
+         begin\ninsert m {\"a\":2}\ninsert m {\"a\":1}\ncount m\nabort\ncount m\n",
+    )?;
+    anyhow::ensure!(
+        out.contains("run `abort`"),
+        "no hint after the doomed read: {out:?}"
+    );
+    anyhow::ensure!(out.ends_with("1\n$ "), "abort did not recover: {out:?}");
+    Ok(())
+}
+
+#[test]
+fn exit_with_open_transaction_prints_aborted() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    for tail in ["exit\n", ""] {
+        let out = run_repl(
+            &db,
+            format!("create-model m\nbegin\ninsert m {{\"a\":1}}\n{tail}"),
+        )?;
+        anyhow::ensure!(
+            out.contains("transaction aborted"),
+            "no message for {tail:?}: {out:?}"
+        );
+        let out = run_repl(&db, "count m\n")?;
+        anyhow::ensure!(!out.contains("recovered"), "unexpected output: {out:?}");
+        anyhow::ensure!(out.contains("0\n"), "transaction leaked: {out:?}");
+        run_repl(&db, "drop-model m\n")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn second_repl_reports_database_in_use() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("repl.db");
+    let (mut first, stdin, _) = spawn_until(&db, b"create-model m\n", "OK\n")?;
+    let mut second = Command::new(env!("CARGO_BIN_EXE_storage-engine-rs"))
+        .arg(&db)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut err = String::new();
+    second
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stderr"))?
+        .read_to_string(&mut err)?;
+    let status = second.wait()?;
+    first.kill()?;
+    first.wait()?;
+    drop(stdin);
+    anyhow::ensure!(!status.success(), "second repl should fail");
+    anyhow::ensure!(
+        err.contains("database is in use by another process"),
+        "unexpected stderr: {err:?}"
+    );
+    Ok(())
+}

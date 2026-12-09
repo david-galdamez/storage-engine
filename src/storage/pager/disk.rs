@@ -3,7 +3,7 @@
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     os::unix::fs::FileExt,
     path::Path,
 };
@@ -99,12 +99,16 @@ impl Pager {
     ///   if a `-wal` file is already there: a stale log must never be replayed
     ///   into a new database, so it is refused before anything is created.
     /// - [`PagerError::Wal`] if creating the WAL fails.
+    ///
+    /// The new file is locked exclusively (see [`PagerError::Locked`]); it
+    /// cannot already be held by someone else because it did not exist.
     pub fn create(path: &Path, pager_option: PagerOptions) -> Result<Self, PagerError> {
         let wal_file = wal_path(path);
         if wal_file.try_exists()? {
             return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
         }
         let file = File::create_new(path)?;
+        lock_exclusive(&file)?;
         let sync_mode = SyncMode::Full;
 
         let file_header = FileHeader::new(pager_option.page_size);
@@ -144,8 +148,10 @@ impl Pager {
     ///
     /// # Errors
     ///
-    /// The checks run in this order, and the first one that fails is returned:
+    /// The file is locked exclusively first, before the WAL is touched. The
+    /// checks then run in this order, and the first one that fails is returned:
     ///
+    /// - [`PagerError::Locked`] if another pager or process holds the lock.
     /// - [`PagerError::Wal`] if the WAL header is corrupt or its page size
     ///   differs from the database's. Checked first, during recovery.
     /// - [`PagerError::Io`] if the file does not exist, cannot be opened for
@@ -161,6 +167,7 @@ impl Pager {
     ///   if the checksum of the whole page 0 is wrong.
     pub fn open(path: &Path) -> Result<Self, PagerError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
+        lock_exclusive(&file)?;
         let sync_mode = SyncMode::Full;
 
         // Recovery runs before the checks below: replay may repair a torn
@@ -306,6 +313,7 @@ impl Pager {
     /// - [`PagerError::Corrupted`] with `page_id` if the checksum is wrong. A
     ///   page that was allocated but never written always fails here.
     /// - [`PagerError::Poisoned`] if an earlier commit failed.
+    /// - [`PagerError::TransactionAborted`] if the open transaction is doomed.
     ///
     /// Inside an operation, a page changed earlier in the same operation is
     /// read from memory (read-your-writes).
@@ -328,6 +336,9 @@ impl Pager {
         }
 
         if let Some(op) = &self.op {
+            if op.doomed {
+                return Err(PagerError::TransactionAborted);
+            }
             if let Some(image) = op.dirty.get(&page_id) {
                 buffer.copy_from_slice(image);
                 return verify(page_id, buffer);
@@ -755,26 +766,118 @@ impl Pager {
         f: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<T, E> {
         self.check_poisoned()?;
-        if self.op.is_some() {
-            return f(self);
+        if let Some(op) = &mut self.op {
+            if op.doomed {
+                return Err(PagerError::TransactionAborted.into());
+            }
+            if !op.explicit || op.in_statement {
+                return f(self);
+            }
+            // Statement boundary of an explicit transaction (ADR 0015): a
+            // failure after staging a page dooms it; one before keeps it usable.
+            op.in_statement = true;
+            let writes_before = op.writes;
+            let result = f(self);
+            if let Some(op) = &mut self.op {
+                op.in_statement = false;
+                if result.is_err() && op.writes != writes_before {
+                    op.doomed = true;
+                }
+            }
+            return result;
         }
 
+        self.begin_op(false);
+
+        match f(self) {
+            Ok(value) => {
+                self.commit_op()?;
+                Ok(value)
+            }
+            Err(e) => {
+                self.abort_op();
+                Err(e)
+            }
+        }
+    }
+
+    /// Starts an explicit transaction: every [`Pager::atomic`] call (and so
+    /// every B+Tree or catalog call) joins it, and nothing reaches the WAL
+    /// until [`Pager::commit_transaction`] writes one record with all the
+    /// changed pages (ADR 0015; _Database Internals_, Ch. 5, "Recovery").
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if an earlier commit failed.
+    /// - [`PagerError::TransactionInProgress`] if an operation or a
+    ///   transaction is already open.
+    pub fn begin_transaction(&mut self) -> Result<(), PagerError> {
+        self.check_poisoned()?;
+        if self.op.is_some() {
+            return Err(PagerError::TransactionInProgress);
+        }
+        self.begin_op(true);
+        Ok(())
+    }
+
+    /// Commits the open transaction as one WAL record, like the commit of an
+    /// atomic operation (see [`Pager::atomic`] for the failure modes). If the
+    /// record cannot be encoded the transaction is closed as an abort and
+    /// the pager stays usable.
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if an earlier commit failed.
+    /// - [`PagerError::NoTransaction`] if no explicit transaction is open.
+    /// - [`PagerError::TransactionAborted`] if a statement failed after
+    ///   staging a page; the transaction is closed as an abort.
+    /// - The commit errors of [`Pager::atomic`].
+    pub fn commit_transaction(&mut self) -> Result<(), PagerError> {
+        self.check_poisoned()?;
+        if !self.in_transaction() {
+            return Err(PagerError::NoTransaction);
+        }
+        if matches!(&self.op, Some(op) if op.doomed) {
+            self.abort_op();
+            return Err(PagerError::TransactionAborted);
+        }
+        self.commit_op()
+    }
+
+    /// Aborts the open transaction (doomed or not): drops its pages and
+    /// restores the file header. Nothing was written to the WAL or the
+    /// database file (no-steal).
+    ///
+    /// # Errors
+    ///
+    /// - [`PagerError::Poisoned`] if an earlier commit failed.
+    /// - [`PagerError::NoTransaction`] if no explicit transaction is open.
+    pub fn abort_transaction(&mut self) -> Result<(), PagerError> {
+        self.check_poisoned()?;
+        if !self.in_transaction() {
+            return Err(PagerError::NoTransaction);
+        }
+        self.abort_op();
+        Ok(())
+    }
+
+    /// Whether an explicit transaction is open.
+    #[must_use]
+    pub const fn in_transaction(&self) -> bool {
+        matches!(&self.op, Some(op) if op.explicit)
+    }
+
+    /// Opens the operation state shared by `atomic` and transactions.
+    fn begin_op(&mut self, explicit: bool) {
         self.op = Some(OpState {
             dirty: BTreeMap::new(),
             header_before: self.file_header,
             lsn: self.wal.next_lsn(),
+            explicit,
+            in_statement: false,
+            writes: 0,
+            doomed: false,
         });
-
-        match f(self) {
-            Ok(value) => {
-                self.commit()?;
-                Ok(value)
-            }
-            Err(e) => {
-                self.abort();
-                Err(e)
-            }
-        }
     }
 
     const fn check_poisoned(&self) -> Result<(), PagerError> {
@@ -786,14 +889,14 @@ impl Pager {
     }
 
     /// Drops the current operation and restores the in-memory header.
-    fn abort(&mut self) {
+    fn abort_op(&mut self) {
         if let Some(op) = self.op.take() {
             self.file_header = op.header_before;
         }
     }
 
     /// Makes the current operation durable (ADR 0006, D5).
-    fn commit(&mut self) -> Result<(), PagerError> {
+    fn commit_op(&mut self) -> Result<(), PagerError> {
         let Some(op) = self.op.take() else {
             return Ok(());
         };
@@ -901,12 +1004,13 @@ fn verify(page: PageId, buffer: &[u8]) -> Result<(), PagerError> {
 }
 
 impl Drop for Pager {
-    /// Best-effort checkpoint, skipped when the pager is poisoned or an
-    /// operation is open. The error is ignored on purpose: a failed checkpoint
-    /// never truncates the WAL before the database file is synced, so the next
-    /// open recovers by replaying it.
+    /// Aborts an open operation or transaction, then runs a best-effort
+    /// checkpoint (skipped when the pager is poisoned). The error is ignored
+    /// on purpose: a failed checkpoint never truncates the WAL before the
+    /// database file is synced, so the next open recovers by replaying it.
     fn drop(&mut self) {
-        if !self.poisoned && self.op.is_none() {
+        self.abort_op();
+        if !self.poisoned {
             let _ = self.checkpoint_inner();
         }
     }
@@ -914,11 +1018,27 @@ impl Drop for Pager {
 
 /// Copies `image` into the operation's dirty map, reusing the entry's buffer.
 fn stage_image(op: &mut OpState, id: PageId, image: &[u8]) {
+    op.writes = op.writes.saturating_add(1);
     if let Some(slot) = op.dirty.get_mut(&id) {
         slot.clear();
         slot.extend_from_slice(image);
     } else {
         op.dirty.insert(id, image.to_vec());
+    }
+}
+
+/// Takes a non-blocking exclusive lock on the database file. The lock lives
+/// as long as the `File` does (closing it releases it), so there is no unlock.
+///
+/// shortcut: advisory on unix (only cooperating lockers are stopped, raw
+/// reads still work), mandatory on Windows (it would block raw reads of the
+/// file). See ADR 0015 (section 4) and the cross-platform open decision in
+/// CLAUDE.md.
+fn lock_exclusive(file: &File) -> Result<(), PagerError> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(PagerError::Locked),
+        Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
 

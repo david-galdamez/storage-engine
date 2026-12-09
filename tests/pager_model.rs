@@ -573,12 +573,9 @@ fn apply(pager: &mut Pager, model: &mut Model, path: &Path, op: &Op) -> anyhow::
             let id = u32::try_from(selector.index(usize::try_from(model.page_count)?))?;
             check_page(pager, model, id)?;
         }
-        Op::Reopen => {
-            pager.sync()?;
-            *pager = Pager::open(path)?;
-            pager.set_sync_mode(SyncMode::Off);
-            check_full(pager, model, path)?;
-        }
+        // `run` already dropped the old pager and opened a new one: the file
+        // lock allows only one pager per path (ADR 0015).
+        Op::Reopen => check_full(pager, model, path)?,
         Op::Verify => pager.verify_freelist()?,
         Op::Misuse(misuse) => run_misuse(pager, model, path, misuse)?,
     }
@@ -596,6 +593,13 @@ fn run(page_size: u32, ops: &[Op]) -> anyhow::Result<()> {
     let mut model = Model::new(page_size)?;
     check_cheap(&pager, &model, &path)?;
     for (i, op) in ops.iter().enumerate() {
+        if matches!(op, Op::Reopen) {
+            // Drop first: the file lock refuses a second open of the same path.
+            pager.sync()?;
+            drop(pager);
+            pager = Pager::open(&path).with_context(|| format!("op {i}: {op:?}"))?;
+            pager.set_sync_mode(SyncMode::Off);
+        }
         apply(&mut pager, &mut model, &path, op).with_context(|| format!("op {i}: {op:?}"))?;
         check_cheap(&pager, &model, &path).with_context(|| format!("after op {i}: {op:?}"))?;
     }

@@ -21,4 +21,15 @@ pub(super) struct OpState {
     pub(super) header_before: FileHeader,
     /// LSN stamped into every page of this operation: where its record goes.
     pub(super) lsn: u64,
+    /// Opened by `begin_transaction` (ADR 0015) instead of by `atomic`.
+    pub(super) explicit: bool,
+    /// A statement (the outermost joined `atomic`) is running inside an
+    /// explicit transaction (ADR 0015).
+    pub(super) in_statement: bool,
+    /// Number of page images staged so far. A statement that fails after this
+    /// changed dooms the transaction.
+    pub(super) writes: u64,
+    /// A statement failed after staging a page: the transaction can only be
+    /// aborted (ADR 0015).
+    pub(super) doomed: bool,
 }

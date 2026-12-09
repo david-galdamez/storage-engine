@@ -401,3 +401,26 @@ do:
   in-memory copy of the latest committed version) and a large operation could
   exhaust the pool (ADR 0007, option 2). The pool owns the committed pages;
   the map owns the uncommitted ones.
+
+## Amendment 3 (2026-12-09): explicit transactions
+
+Phase 9 (ADR 0015) lets an operation be an explicit transaction. The WAL format,
+the record protocol, recovery and the no-steal rule do not change. Three points
+of this ADR are extended:
+
+- **One record per transaction.** An explicit transaction is still one
+  `PageImages` record, written at commit, with every page the transaction
+  dirtied. `begin` and `abort` write nothing. A statement inside it (an
+  `atomic` call) joins the open operation and does not write. The crash
+  scenarios of Amendment 1 apply to the commit record unchanged.
+- **Failed statements.** A statement that fails after staging one or more pages
+  dooms the transaction: later reads, writes and `commit` return
+  `TransactionAborted`, and `commit` closes it as an abort. A statement that
+  fails before it stages a page leaves the transaction usable. The statement
+  boundary is the outermost joined `atomic`.
+- **Drop.** `Pager::drop` and `Database::drop` abort an open transaction first
+  (drop its dirty pages and restore `header_before`), then run the best-effort
+  checkpoint. Before Phase 9, drop only checkpointed.
+
+No format ADR is needed: the WAL `kind` byte and the record layout are the same.
+See ADR 0015 (options 5, 6 and 9).

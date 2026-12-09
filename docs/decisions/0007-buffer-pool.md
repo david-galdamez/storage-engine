@@ -267,3 +267,22 @@ Observability: `Pager::pool_stats()` returns a copy of the counters, the REPL
   bytes; persisting the pool size; removing ADR 0005 amendment 1.
 - Amends ADR 0006 (commit apply step, checkpoint step 0) and revisits ADR
   0005 amendment 1. No new dependency, no `unsafe`, no format change.
+
+## Amendment 1 (2026-12-09): concurrency deferred with MVCC
+
+Phase 9 (ADR 0015) keeps `RefCell<BufferPool>`. `Pager` and `Database` are
+`Send` and `!Sync`, guarded by a compile-time `assert_send::<Database>()`
+test. The pool stays a single-threaded structure, and the out-of-scope list
+above ("concurrency", "zero-copy read guards") stays open.
+
+The change is deferred to the MVCC follow-up (after Phase 11). When concurrent
+readers arrive, the pager splits into:
+
+- shared committed state (the data file and the committed pool frames), which
+  readers use through latches or a lock; and
+- per-session transaction state (the op map, `header_before` and the
+  transaction flags), owned by one writer at a time.
+
+Frames then move behind latches. Zero-copy frame guards, which would let the
+B+Tree read a page without copying it out of the pool, are deferred with them.
+Until then, reads copy out as before (ADR 0005 amendment 1 stays).

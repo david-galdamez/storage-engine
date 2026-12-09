@@ -2,8 +2,24 @@
 //! "Recovery").
 //!
 //! `tests/crash.rs` checks hand-picked crash states of five operations. This
-//! binary generates both sides: a random sequence of `create`, `put`, `delete`
-//! and `checkpoint`, and random crash states the commit order can leave.
+//! binary generates both sides: a random sequence of `create`, `put`, `delete`,
+//! `checkpoint` and explicit transactions, and random crash states the commit
+//! order can leave.
+//!
+//! # Transactions
+//!
+//! `Txn { ops, commit }` runs `begin_transaction`, its operations, then
+//! `commit_transaction` or `abort_transaction` on the raw pager. A committed
+//! transaction is ONE WAL record (ADR 0015) and the model applies all its
+//! operations, in order, as one step. An aborted transaction adds no record and
+//! changes nothing: the run checks that the WAL end, the page count, the free
+//! page count and the pool `write_backs` are the same after the abort (the
+//! `write_backs` check only runs with the default pool, where no frame is
+//! evicted; a small pool may write back committed frames to read other pages).
+//! Operations inside a transaction are resolved against the transaction's own
+//! view, so a delete can target a tree created earlier in the same transaction.
+//! Records, `R` and every crash state below are per record, so a record that is
+//! a whole transaction is cut, torn and replayed like any other.
 //!
 //! # Property
 //!
@@ -122,6 +138,12 @@ enum Op {
         tree: Index,
     },
     Checkpoint,
+    /// An explicit transaction. Its operations are never `Checkpoint` or
+    /// `Txn` (dropped when resolved).
+    Txn {
+        ops: Vec<Self>,
+        commit: bool,
+    },
 }
 
 /// Where the WAL is cut.
@@ -155,7 +177,7 @@ struct Crash {
 }
 
 /// An operation with every choice resolved: trees are positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Act {
     Put {
         tree: usize,
@@ -173,9 +195,15 @@ enum Act {
         tree: usize,
     },
     Checkpoint,
+    /// A transaction of simple acts; applied to the model only if `commit`.
+    Txn {
+        acts: Vec<Self>,
+        commit: bool,
+    },
 }
 
-fn op() -> impl Strategy<Value = Op> {
+/// Every operation except a transaction.
+fn simple_op() -> impl Strategy<Value = Op> {
     prop_oneof![
         50 => (
             any::<Index>(),
@@ -188,6 +216,14 @@ fn op() -> impl Strategy<Value = Op> {
         2 => Just(Op::Create),
         1 => any::<Index>().prop_map(|tree| Op::Destroy { tree }),
         3 => Just(Op::Checkpoint),
+    ]
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        85 => simple_op(),
+        15 => (prop::collection::vec(simple_op(), 0..8), any::<bool>())
+            .prop_map(|(ops, commit)| Op::Txn { ops, commit }),
     ]
 }
 
@@ -227,48 +263,71 @@ fn pick(index: Index, len: usize) -> Option<usize> {
     }
 }
 
-/// Resolves the tree choices against the number of trees at each step.
-/// `Create` at the limit and `Destroy` of the last tree are dropped.
+/// Resolves one operation against the number of trees, which it updates.
+/// `Create` at the limit and `Destroy` of the last tree are dropped, and so
+/// is a `Txn` (the caller handles it).
+fn resolve_one(op: &Op, trees: &mut usize) -> Option<Act> {
+    match op {
+        Op::Put {
+            tree,
+            key,
+            len,
+            seed,
+        } => Some(Act::Put {
+            tree: pick(*tree, *trees)?,
+            key: *key,
+            len: *len,
+            seed: *seed,
+        }),
+        Op::Delete { tree, key } => Some(Act::Delete {
+            tree: pick(*tree, *trees)?,
+            key: *key,
+        }),
+        Op::Create => {
+            if *trees < MAX_TREES {
+                *trees = trees.saturating_add(1);
+                Some(Act::Create)
+            } else {
+                None
+            }
+        }
+        Op::Destroy { tree } => {
+            if *trees > 1 {
+                let tree = pick(*tree, *trees)?;
+                *trees = trees.saturating_sub(1);
+                Some(Act::Destroy { tree })
+            } else {
+                None
+            }
+        }
+        Op::Checkpoint => Some(Act::Checkpoint),
+        Op::Txn { .. } => None,
+    }
+}
+
+/// Resolves the tree choices against the number of trees at each step. A
+/// transaction sees its own evolving tree count (read-your-writes), and only a
+/// committed one changes the count that follows it.
 fn resolve_ops(ops: &[Op]) -> Vec<Act> {
     let mut trees = 1usize;
     let mut acts = Vec::new();
     for op in ops {
-        match op {
-            Op::Put {
-                tree,
-                key,
-                len,
-                seed,
-            } => {
-                if let Some(tree) = pick(*tree, trees) {
-                    acts.push(Act::Put {
-                        tree,
-                        key: *key,
-                        len: *len,
-                        seed: *seed,
-                    });
-                }
+        if let Op::Txn { ops: inner, commit } = op {
+            let mut view = trees;
+            let inner_acts: Vec<Act> = inner
+                .iter()
+                .filter(|op| !matches!(op, Op::Checkpoint))
+                .filter_map(|op| resolve_one(op, &mut view))
+                .collect();
+            if *commit {
+                trees = view;
             }
-            Op::Delete { tree, key } => {
-                if let Some(tree) = pick(*tree, trees) {
-                    acts.push(Act::Delete { tree, key: *key });
-                }
-            }
-            Op::Create => {
-                if trees < MAX_TREES {
-                    trees = trees.saturating_add(1);
-                    acts.push(Act::Create);
-                }
-            }
-            Op::Destroy { tree } => {
-                if trees > 1
-                    && let Some(tree) = pick(*tree, trees)
-                {
-                    trees = trees.saturating_sub(1);
-                    acts.push(Act::Destroy { tree });
-                }
-            }
-            Op::Checkpoint => acts.push(Act::Checkpoint),
+            acts.push(Act::Txn {
+                acts: inner_acts,
+                commit: *commit,
+            });
+        } else if let Some(act) = resolve_one(op, &mut trees) {
+            acts.push(act);
         }
     }
     acts
@@ -291,35 +350,49 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+/// Applies one act to the models. A transaction applies all its acts in
+/// order if it commits, and nothing if it aborts.
+fn apply_model(models: &mut Vec<Model>, act: &Act) -> Result<()> {
+    match act {
+        Act::Put {
+            tree,
+            key,
+            len,
+            seed,
+        } => {
+            models
+                .get_mut(*tree)
+                .context("no such model")?
+                .insert(model_key(*key), pattern(*len, *seed));
+        }
+        Act::Delete { tree, key } => {
+            models
+                .get_mut(*tree)
+                .context("no such model")?
+                .remove(&model_key(*key));
+        }
+        Act::Create => models.push(Model::new()),
+        Act::Destroy { tree } => {
+            ensure!(*tree < models.len(), "no such model");
+            models.remove(*tree);
+        }
+        Act::Checkpoint => {}
+        Act::Txn { acts, commit } => {
+            if *commit {
+                for act in acts {
+                    apply_model(models, act)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The models after the first `acts_done` acts, one per tree.
 fn model_at(acts: &[Act], acts_done: usize) -> Result<Vec<Model>> {
     let mut models = vec![Model::new()];
     for act in acts.iter().take(acts_done) {
-        match act {
-            Act::Put {
-                tree,
-                key,
-                len,
-                seed,
-            } => {
-                models
-                    .get_mut(*tree)
-                    .context("no such model")?
-                    .insert(model_key(*key), pattern(*len, *seed));
-            }
-            Act::Delete { tree, key } => {
-                models
-                    .get_mut(*tree)
-                    .context("no such model")?
-                    .remove(&model_key(*key));
-            }
-            Act::Create => models.push(Model::new()),
-            Act::Destroy { tree } => {
-                ensure!(*tree < models.len(), "no such model");
-                models.remove(*tree);
-            }
-            Act::Checkpoint => {}
-        }
+        apply_model(&mut models, act)?;
     }
     Ok(models)
 }
@@ -359,6 +432,10 @@ struct Run {
     max_height: usize,
     /// Whether some epoch ended with overflow pages in the file.
     saw_overflow: bool,
+    /// Committed transactions that wrote a record.
+    txn_records: usize,
+    /// Aborted transactions.
+    aborts: usize,
 }
 
 fn state(pager: &Pager, trees: &[BTree], acts_done: usize, path: &Path) -> Result<State> {
@@ -401,7 +478,74 @@ fn apply(pager: &mut Pager, trees: &mut Vec<BTree>, act: &Act) -> Result<Option<
             Ok(None)
         }
         Act::Checkpoint => Ok(None),
+        Act::Txn { .. } => anyhow::bail!("a transaction cannot be applied as one operation"),
     }
+}
+
+/// What an abort must leave as it was.
+#[derive(Debug, PartialEq, Eq)]
+struct Mark {
+    wal_end: u64,
+    page_count: u32,
+    free_pages: u32,
+    write_backs: u64,
+}
+
+fn mark(pager: &Pager) -> Result<Mark> {
+    Ok(Mark {
+        wal_end: pager.wal().end(),
+        page_count: pager.page_count(),
+        free_pages: pager.free_page_count(),
+        write_backs: pager.pool_stats()?.write_backs,
+    })
+}
+
+/// Runs a transaction on the raw pager. On abort the trees are restored and
+/// the pager must look as before the `begin`.
+fn run_txn(
+    run: &mut Run,
+    pager: &mut Pager,
+    trees: &mut Vec<BTree>,
+    acts: &[Act],
+    commit: bool,
+    frames: usize,
+) -> Result<()> {
+    let before = mark(pager)?;
+    let saved = trees.clone();
+    pager.begin_transaction()?;
+    for act in acts {
+        if let Some(tree) = apply(pager, trees, act)? {
+            run.max_height = run.max_height.max(verify_tree(pager, tree)?.height);
+        }
+    }
+    if commit {
+        pager.commit_transaction()?;
+        if pager.wal().end() != before.wal_end {
+            run.txn_records = run.txn_records.saturating_add(1);
+        }
+    } else {
+        pager.abort_transaction()?;
+        *trees = saved;
+        run.aborts = run.aborts.saturating_add(1);
+        let after = mark(pager)?;
+        ensure!(after.wal_end == before.wal_end, "abort moved the WAL end");
+        ensure!(
+            after.page_count == before.page_count,
+            "abort changed the page count"
+        );
+        ensure!(
+            after.free_pages == before.free_pages,
+            "abort changed the free count"
+        );
+        if frames >= DEFAULT_FRAMES {
+            ensure!(
+                after.write_backs == before.write_backs,
+                "abort wrote pages back"
+            );
+        }
+        verify_file(pager, trees)?;
+    }
+    Ok(())
 }
 
 /// Reads the WAL while the pager is alive, checkpoints, then reads the
@@ -446,13 +590,15 @@ fn run(acts: &[Act], frames: usize) -> Result<Run> {
         epochs: Vec::new(),
         max_height: 0,
         saw_overflow: false,
+        txn_records: 0,
+        aborts: 0,
     };
     let mut base = fs::read(&path)?;
     let mut states = vec![state(&pager, &trees, 0, &path)?];
     let header = u64::try_from(HEADER_SIZE)?;
     for (i, act) in acts.iter().enumerate() {
         let done = i.checked_add(1).context("overflow")?;
-        if *act == Act::Checkpoint {
+        if matches!(act, Act::Checkpoint) {
             if pager.wal().end() > header {
                 close_epoch(
                     &mut run,
@@ -468,7 +614,9 @@ fn run(acts: &[Act], frames: usize) -> Result<Run> {
             continue;
         }
         let before = pager.wal().end();
-        if let Some(tree) = apply(&mut pager, &mut trees, act)? {
+        if let Act::Txn { acts, commit } = act {
+            run_txn(&mut run, &mut pager, &mut trees, acts, *commit, frames)?;
+        } else if let Some(tree) = apply(&mut pager, &mut trees, act)? {
             let height = verify_tree(&pager, tree)?.height;
             run.max_height = run.max_height.max(height);
         }
@@ -977,6 +1125,46 @@ fn fixed_acts() -> Result<Vec<Act>> {
                 seed,
             });
         }
+        if i % 10 == 9 {
+            // Commits: puts on both trees, a delete of a key put earlier in the
+            // same transaction, and a tree created and destroyed inside it.
+            let key = (next() % 30).saturating_mul(4);
+            let put = |tree, key, len| Act::Put {
+                tree,
+                key,
+                len,
+                seed: 7,
+            };
+            acts.push(Act::Txn {
+                acts: vec![
+                    put(0, key, 2000),
+                    put(1, key, 900),
+                    Act::Delete { tree: 0, key },
+                    Act::Create,
+                    put(2, key, 100),
+                    Act::Destroy { tree: 2 },
+                ],
+                commit: true,
+            });
+        }
+        if i % 10 == 4 {
+            // Aborts: writes, a new tree, and a destroyed one; nothing stays.
+            let key = (next() % 30).saturating_mul(4);
+            acts.push(Act::Txn {
+                acts: vec![
+                    Act::Put {
+                        tree: 0,
+                        key,
+                        len: 2500,
+                        seed: 9,
+                    },
+                    Act::Create,
+                    Act::Destroy { tree: 0 },
+                    Act::Delete { tree: 1, key },
+                ],
+                commit: false,
+            });
+        }
         if i == 39 || i == 79 {
             acts.push(Act::Checkpoint);
         }
@@ -999,6 +1187,12 @@ fn fixed_sequence_crashes_at_every_record() -> Result<()> {
             .any(|(a, b)| b.free_pages < a.free_pages)
     });
     ensure!(freed, "no commit took a page from the free list");
+    ensure!(
+        run.txn_records >= 8,
+        "{} transaction records",
+        run.txn_records
+    );
+    ensure!(run.aborts >= 8, "{} aborted transactions", run.aborts);
 
     let views = views(&run)?;
     let dir = tempfile::tempdir()?;

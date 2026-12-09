@@ -88,6 +88,10 @@ pub enum PageError {
 /// Errors from the file-backed pager.
 #[derive(Debug, thiserror::Error)]
 pub enum PagerError {
+    /// The database file is locked by another pager or process (ADR 0015).
+    /// Nothing was changed: the WAL was not opened and recovery did not run.
+    #[error("The database is in use by another process or handle")]
+    Locked,
     /// An operating-system I/O error.
     #[error("Io error: {0}")]
     Io(#[from] std::io::Error),
@@ -167,4 +171,22 @@ pub enum PagerError {
     /// [`Pager::atomic`](crate::storage::pager::disk::Pager::atomic).
     #[error("Cannot checkpoint inside an atomic operation")]
     OperationInProgress,
+
+    /// `begin_transaction` was called while an operation or a transaction is
+    /// already open. There is one transaction at a time (ADR 0015).
+    #[error("A transaction is already in progress")]
+    TransactionInProgress,
+
+    /// `commit_transaction` or `abort_transaction` was called with no
+    /// explicit transaction open.
+    #[error("No transaction in progress")]
+    NoTransaction,
+
+    /// The open transaction is doomed: a statement failed after it had staged
+    /// at least one page, so the transaction may hold a half-applied
+    /// statement. Reads, writes and `commit_transaction` return this; commit
+    /// closes the transaction as an abort, and `abort_transaction` closes it
+    /// too (ADR 0015).
+    #[error("Transaction aborted by a failed statement")]
+    TransactionAborted,
 }

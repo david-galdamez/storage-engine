@@ -7,6 +7,7 @@
 //! every operation reads the catalog (ADR 0010, Q13).
 
 // shortcut: catalog bound to the B+Tree engine, generalize when a second engine exists
+// shortcut: transactions live on Database (through the pager), not on the StorageEngine trait; move them there when a second engine exists
 
 use std::ops::Bound;
 use std::path::Path;
@@ -165,9 +166,79 @@ impl Database {
         })
     }
 
+    /// Opens a transaction: every write until [`Database::commit`] or
+    /// [`Database::abort`] joins it, and nothing reaches the WAL before
+    /// commit (ADR 0015).
+    ///
+    /// # Errors
+    ///
+    /// A [`CatalogError::Pager`] with `TransactionInProgress` if one is open,
+    /// or `Poisoned`.
+    pub fn begin(&mut self) -> Result<(), CatalogError> {
+        Ok(self.engine.pager_mut().begin_transaction()?)
+    }
+
+    /// Commits the open transaction as one WAL record.
+    ///
+    /// # Errors
+    ///
+    /// A [`CatalogError::Pager`] with `NoTransaction`, `TransactionAborted`
+    /// (a statement failed after staging a page; the transaction is closed
+    /// as an abort), or a commit error.
+    pub fn commit(&mut self) -> Result<(), CatalogError> {
+        Ok(self.engine.pager_mut().commit_transaction()?)
+    }
+
+    /// Aborts the open transaction, doomed or not. The database is as it was
+    /// at [`Database::begin`].
+    ///
+    /// # Errors
+    ///
+    /// A [`CatalogError::Pager`] with `NoTransaction` or `Poisoned`.
+    pub fn abort(&mut self) -> Result<(), CatalogError> {
+        Ok(self.engine.pager_mut().abort_transaction()?)
+    }
+
+    /// Whether an explicit transaction is open.
+    #[must_use]
+    pub const fn in_transaction(&self) -> bool {
+        self.engine.pager().in_transaction()
+    }
+
+    /// Runs `f` in a transaction: commits if it returns `Ok`, aborts if it
+    /// returns `Err` (and returns that error, even if the abort fails).
+    ///
+    /// # Errors
+    ///
+    /// Whatever `f` returns, or the errors of [`Database::begin`] and
+    /// [`Database::commit`] converted into `E`.
+    pub fn transaction<T, E>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<CatalogError>,
+    {
+        self.begin()?;
+        match f(self) {
+            Ok(value) => {
+                self.commit()?;
+                Ok(value)
+            }
+            Err(e) => {
+                if self.in_transaction() {
+                    // The original error wins over a failed abort.
+                    let _ = self.abort();
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Creates a model: a new empty tree and its descriptor in the catalog,
     /// as one pager operation. Any error aborts it, so the file is left as it
     /// was (same page count, nothing logged). Does not sync.
+    ///
+    ///
+    /// Joins an open transaction ([`Database::begin`]) and commits with it;
+    /// without one it is autocommit, one WAL record per call.
     ///
     /// # Errors
     ///
@@ -201,6 +272,10 @@ impl Database {
     ///
     /// The whole drop is one WAL record with an image of every freed page
     /// (ADR 0010, Consequences).
+    ///
+    ///
+    /// Joins an open transaction ([`Database::begin`]) and commits with it;
+    /// without one it is autocommit, one WAL record per call.
     ///
     /// # Errors
     ///
@@ -236,6 +311,10 @@ impl Database {
     /// Later [`Database::insert`], [`Database::replace`] and
     /// [`Database::delete`] keep the index in step, and so do the query write
     /// paths (`update_many`, `update_one`, `delete_many`).
+    ///
+    ///
+    /// Joins an open transaction ([`Database::begin`]) and commits with it;
+    /// without one it is autocommit, one WAL record per call.
     ///
     /// # Errors
     ///
@@ -284,6 +363,10 @@ impl Database {
     /// rewrites the model descriptor without it, as one pager operation. Any
     /// error aborts it. Does not sync.
     ///
+    ///
+    /// Joins an open transaction ([`Database::begin`]) and commits with it;
+    /// without one it is autocommit, one WAL record per call.
+    ///
     /// # Errors
     ///
     /// [`CatalogError::InvalidName`], [`CatalogError::ModelNotFound`],
@@ -328,6 +411,10 @@ impl Database {
     /// Inserts the document `doc` under `id` in `model`, as one pager
     /// operation. Does not sync.
     ///
+    ///
+    /// Joins an open transaction ([`Database::begin`]) and commits with it;
+    /// without one it is autocommit, one WAL record per call.
+    ///
     /// # Errors
     ///
     /// [`CatalogError::DuplicateId`] if `id` exists (the operation aborts, so
@@ -340,6 +427,10 @@ impl Database {
 
     /// Replaces the document stored under `id` in `model` with `doc`, as one
     /// pager operation. `doc` must carry the same `_id`. Does not sync.
+    ///
+    ///
+    /// Joins an open transaction ([`Database::begin`]) and commits with it;
+    /// without one it is autocommit, one WAL record per call.
     ///
     /// # Errors
     ///
@@ -405,6 +496,10 @@ impl Database {
     /// This is the write hook of the query layer (ADR 0013): it lets a write
     /// loop use [`BTree::range`] and the pager directly, which
     /// [`Database::scan`] (`&self`) cannot.
+    ///
+    ///
+    /// Joins an open transaction ([`Database::begin`]) and commits with it;
+    /// without one it is autocommit, one WAL record per call.
     ///
     /// # Errors
     ///
@@ -492,6 +587,10 @@ impl Database {
     /// Deletes the document stored under `id` in `model` and its entry in
     /// every index, as one pager operation. Returns whether it existed. Does
     /// not sync. The document is read only when the model has indexes.
+    ///
+    ///
+    /// Joins an open transaction ([`Database::begin`]) and commits with it;
+    /// without one it is autocommit, one WAL record per call.
     ///
     /// # Errors
     ///
