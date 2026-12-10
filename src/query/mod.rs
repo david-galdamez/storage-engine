@@ -8,14 +8,16 @@ pub mod error;
 pub mod exec;
 pub mod filter;
 pub mod path;
+pub mod pipeline;
 pub mod plan;
 pub mod projection;
 pub mod update;
 
 pub use error::QueryError;
+pub use pipeline::Pipeline;
 
 use crate::document::DocumentBuilder;
-use crate::document::json::{JsonMode, parse_into_mode};
+use crate::document::json::{JsonMode, parse_into_mode, parse_value_into_mode};
 
 /// Longest field path in segments (`document::MAX_DEPTH`): a deeper path can
 /// never match.
@@ -33,6 +35,15 @@ pub const MAX_PROJECTION_PATHS: usize = 256;
 /// Most paths in one update (the conflict check is O(n^2)).
 pub const MAX_UPDATE_PATHS: usize = 256;
 
+/// Most stages in one aggregation pipeline.
+pub const MAX_PIPELINE_STAGES: usize = 64;
+
+/// Most keys in one `$sort`.
+pub const MAX_SORT_KEYS: usize = 32;
+
+/// Most output fields in one `$group`.
+pub const MAX_GROUP_FIELDS: usize = 256;
+
 /// Parses a filter, projection or update from JSON text (extended input mode)
 /// into the caller's buffer. `out` is cleared first.
 ///
@@ -43,6 +54,31 @@ pub fn parse_json(text: &str, out: &mut Vec<u8>) -> Result<(), QueryError> {
     out.clear();
     let mut b = DocumentBuilder::new(out);
     parse_into_mode(text, &mut b, JsonMode::Extended)?;
+    b.finish()?;
+    Ok(())
+}
+
+/// Parses an aggregation pipeline from JSON text.
+///
+/// The text is a JSON array in extended input mode. It is written into the
+/// caller's buffer as the root document `{"pipeline": [...]}`, and `out` is
+/// cleared first. Validate the `pipeline` array with [`Pipeline::new`].
+///
+/// # Errors
+/// `InvalidPipeline` when the text is not a JSON array. `Document` for
+/// malformed JSON, bad extended forms, duplicate keys or a document that is
+/// too large or too deep.
+pub fn parse_pipeline(text: &str, out: &mut Vec<u8>) -> Result<(), QueryError> {
+    out.clear();
+    if !text.trim_start().starts_with('[') {
+        return Err(QueryError::InvalidPipeline {
+            path: String::new(),
+            reason: "a pipeline must be an array",
+        });
+    }
+    let mut b = DocumentBuilder::new(out);
+    b.key("pipeline")?;
+    parse_value_into_mode(text, &mut b, JsonMode::Extended)?;
     b.finish()?;
     Ok(())
 }

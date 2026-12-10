@@ -25,6 +25,15 @@ pub enum QueryError {
         /// Which rule was broken.
         reason: &'static str,
     },
+    /// An aggregation pipeline breaks the rules. `path` locates the stage and
+    /// field, for example `2.$sort.a`.
+    #[error("Invalid pipeline at '{path}': {reason}")]
+    InvalidPipeline {
+        /// Location in the pipeline.
+        path: String,
+        /// Which rule was broken.
+        reason: &'static str,
+    },
     /// An update breaks the rules.
     #[error("Invalid update at '{path}': {reason}")]
     InvalidUpdate {
