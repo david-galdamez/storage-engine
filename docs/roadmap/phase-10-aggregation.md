@@ -168,7 +168,7 @@ Each step is one commit on `feat/aggregation`, in order. Each commit passes
 | # | Step | Goal | Reading | Status |
 |---|---|---|---|---|
 | 0 | ADR and roadmap | ADR 0016 (proposed), this file, README row 10 | Ch. 1 DBMS Architecture | Done in the working tree (`docs: add phase 10 plan and ADR 0016`) |
-| 1 | Parse one JSON value | `json::parse_value_into_mode`; `feat(document): parse a single JSON value into a builder` | Ch. 1 | Planned |
+| 1 | Parse one JSON value | `json::parse_value_into_mode`; `feat(document): parse a single JSON value into a builder` | Ch. 1 | Done |
 | 2 | Validate pipelines | `parse_pipeline`, `Pipeline::new`, `Stage`, `InvalidPipeline`; `feat(query): validate aggregation pipelines` | Ch. 1 | Planned |
 | 3 | Streaming stages | push chain, `$match`, `$project`, `$skip`, `$limit`, `$count`, `aggregate`; `read_scan` and `choose` become `pub(super)`; `feat(query): run streaming aggregation stages` | Graefe, Volcano | Planned |
 | 4 | `$sort` | arena, spans, stable sort, `MemoryLimit`; `feat(query): sort aggregation results by any field` | Ch. 1 | Planned |
