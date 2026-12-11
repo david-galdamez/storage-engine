@@ -43,6 +43,9 @@ pub const MAX_PIPELINE_STAGES: usize = 64;
 /// Most keys in one `$sort`.
 pub const MAX_SORT_KEYS: usize = 32;
 
+/// Most memory one blocking stage may hold (document bytes plus bookkeeping).
+pub const MAX_STAGE_BYTES: usize = 100 * 1024 * 1024;
+
 /// Most output fields in one `$group`.
 pub const MAX_GROUP_FIELDS: usize = 256;
 

@@ -171,7 +171,7 @@ Each step is one commit on `feat/aggregation`, in order. Each commit passes
 | 1 | Parse one JSON value | `json::parse_value_into_mode`; `feat(document): parse a single JSON value into a builder` | Ch. 1 | Done |
 | 2 | Validate pipelines | `parse_pipeline`, `Pipeline::new`, `Stage`, `InvalidPipeline`; `feat(query): validate aggregation pipelines` | Ch. 1 | Done |
 | 3 | Streaming stages | push chain, `$match`, `$project`, `$skip`, `$limit`, `$count`, `aggregate`; `read_scan` and `choose` become `pub(super)`; `feat(query): run streaming aggregation stages` | Graefe, Volcano | Done |
-| 4 | `$sort` | arena, spans, stable sort, `MemoryLimit`; `feat(query): sort aggregation results by any field` | Ch. 1 | Planned |
+| 4 | `$sort` | arena, spans, stable sort, `MemoryLimit`; `feat(query): sort aggregation results by any field` | Ch. 1 | Done |
 | 5 | Group accumulators | `Acc` for `$sum`, `$avg`, `$min`, `$max`, `$count`, `Overflow`; `feat(query): add group accumulators` | Graefe, Query Evaluation Techniques | Planned |
 | 6 | `$group` | `BTreeMap` keyed by `encode_value`, composite `_id`, `KeyError` mapping; `feat(query): execute group stages` | Graefe, Query Evaluation Techniques | Planned |
 | 7 | Naive-model test | proptest against an in-memory model; `test(query): check aggregation against a naive model` | Ch. 4 | Planned |

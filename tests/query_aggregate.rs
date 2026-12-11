@@ -231,20 +231,187 @@ fn callback_error_is_returned() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn sort_is_rejected_before_any_scan() -> Result<()> {
-    let (_d, path) = temp_db()?;
-    let db = filled(&path, 3)?;
-    let r = run(&db, r#"[{"$match": {}}, {"$sort": {"x": 1}}]"#);
-    match r {
-        Err(e) => match e.downcast::<QueryError>()? {
-            QueryError::InvalidPipeline { path, reason } => {
-                ensure!(path == "1.$sort" && reason == "$sort not supported yet");
-            }
-            other => anyhow::bail!("{other:?}"),
-        },
-        Ok(_) => anyhow::bail!("expected an error"),
+/// A database with model `m` holding `{"_id": id(n), ...}` for each
+/// `(n, json)` pair, in the given insert order.
+fn with_docs(path: &std::path::Path, docs: &[(u8, &str)]) -> Result<Database> {
+    let mut db = Database::from_pager(new_pager(path)?)?;
+    db.create_model("m", None)?;
+    for (n, text) in docs {
+        let mut buf = Vec::new();
+        let mut b = DocumentBuilder::new(&mut buf);
+        b.key("_id")?;
+        b.uuid(id(*n))?;
+        json::parse_into(text, &mut b)?;
+        b.finish()?;
+        db.insert("m", id(*n), &buf)?;
     }
+    Ok(db)
+}
+
+#[test]
+fn sort_both_directions_is_stable() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 12)?;
+    // x = n % 5; ties keep scan (_id) order in both directions.
+    ensure!(ids(&run(&db, r#"[{"$sort": {"x": 1}}]"#)?) == [5, 10, 1, 6, 11, 2, 7, 12, 3, 8, 4, 9]);
+    ensure!(
+        ids(&run(&db, r#"[{"$sort": {"x": -1}}]"#)?) == [4, 9, 3, 8, 2, 7, 12, 1, 6, 11, 5, 10]
+    );
+    // All keys equal: the output is the scan order.
+    ensure!(ids(&run(&db, r#"[{"$sort": {"nope": 1}}]"#)?) == (1..=12).collect::<Vec<u8>>());
+    ensure!(ids(&run(&db, r#"[{"$sort": {"nope": -1}}]"#)?) == (1..=12).collect::<Vec<u8>>());
+    Ok(())
+}
+
+#[test]
+fn sort_several_keys_object_and_array_form() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 12)?;
+    ensure!(
+        ids(&run(&db, r#"[{"$sort": [{"x": 1}, {"y": -1}]}]"#)?)
+            == [10, 5, 11, 6, 1, 12, 7, 2, 8, 3, 9, 4]
+    );
+    ensure!(
+        ids(&run(&db, r#"[{"$sort": [{"x": -1}, {"y": 1}]}]"#)?)
+            == [4, 9, 3, 8, 2, 7, 12, 1, 6, 11, 5, 10]
+    );
+    // The first key has priority over the second.
+    ensure!(
+        ids(&run(&db, r#"[{"$sort": [{"y": -1}, {"x": 1}]}]"#)?)
+            == (1..=12).rev().collect::<Vec<u8>>()
+    );
+    // A one-key array equals the object form.
+    ensure!(
+        ids(&run(&db, r#"[{"$sort": [{"x": -1}]}]"#)?)
+            == ids(&run(&db, r#"[{"$sort": {"x": -1}}]"#)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn sort_mixed_types_follow_the_type_order() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = with_docs(
+        &path,
+        &[
+            (1, r#"{"v": "b"}"#),
+            (2, r#"{"v": 3}"#),
+            (3, r#"{"v": null}"#),
+            (4, r"{}"),
+            (5, r#"{"v": [1, 2]}"#),
+            (6, r#"{"v": 1.5}"#),
+            (7, r#"{"v": true}"#),
+            (8, r#"{"v": {"a": 1}}"#),
+            (9, r#"{"v": "a"}"#),
+            (10, r#"{"v": [0]}"#),
+        ],
+    )?;
+    // Null and missing are equal (scan order 3, 4), then numbers, strings,
+    // objects, arrays (as whole values), bool.
+    let want = [3, 4, 6, 2, 9, 1, 8, 10, 5, 7];
+    ensure!(ids(&run(&db, r#"[{"$sort": {"v": 1}}]"#)?) == want);
+    // Descending reverses the order, but equal keys keep scan order.
+    let want_desc = [7, 5, 10, 8, 1, 9, 2, 6, 3, 4];
+    ensure!(ids(&run(&db, r#"[{"$sort": {"v": -1}}]"#)?) == want_desc);
+    Ok(())
+}
+
+#[test]
+fn sort_matches_order_compare() -> Result<()> {
+    use std::cmp::Ordering;
+    use storage_engine_rs::document::order::compare;
+    ensure!(compare(Value::Null, Value::Int64(0)) == Ordering::Less);
+    ensure!(compare(Value::Int64(3), Value::Float64(1.5)) == Ordering::Greater);
+    ensure!(compare(Value::Float64(1.5), Value::String("a")) == Ordering::Less);
+    ensure!(compare(Value::Bool(true), Value::Null) == Ordering::Greater);
+    Ok(())
+}
+
+#[test]
+fn sort_nested_path() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = with_docs(
+        &path,
+        &[
+            (1, r#"{"a": {"b": 5}}"#),
+            (2, r#"{"a": {"b": 1}}"#),
+            (3, r#"{"a": 7}"#),
+            (4, r#"{"a": {"b": 3}}"#),
+            (5, r#"{"a": {"b": 1}}"#),
+        ],
+    )?;
+    ensure!(ids(&run(&db, r#"[{"$sort": {"a.b": 1}}]"#)?) == [3, 2, 5, 4, 1]);
+    ensure!(ids(&run(&db, r#"[{"$sort": {"a.b": -1}}]"#)?) == [1, 4, 2, 5, 3]);
+    Ok(())
+}
+
+#[test]
+fn sort_with_limit_skip_count_and_project() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 12)?;
+    // $limit after $sort cuts the sorted output.
+    ensure!(ids(&run(&db, r#"[{"$sort": {"y": -1}}, {"$limit": 3}]"#)?) == [12, 11, 10]);
+    ensure!(
+        ids(&run(
+            &db,
+            r#"[{"$sort": {"y": -1}}, {"$skip": 2}, {"$limit": 2}]"#
+        )?) == [10, 9]
+    );
+    // $limit before $sort cuts the input first.
+    ensure!(ids(&run(&db, r#"[{"$limit": 3}, {"$sort": {"y": -1}}]"#)?) == [3, 2, 1]);
+    ensure!(field(&run(&db, r#"[{"$sort": {"y": 1}}, {"$count": "n"}]"#)?, "n")? == [12]);
+    // The $limit breaks downstream of the sort; $count still flushes.
+    ensure!(
+        field(
+            &run(
+                &db,
+                r#"[{"$sort": {"y": 1}}, {"$limit": 2}, {"$count": "n"}]"#
+            )?,
+            "n"
+        )? == [2]
+    );
+    // $project before and after $sort.
+    let out = run(&db, r#"[{"$project": {"y": 1}}, {"$sort": {"y": -1}}]"#)?;
+    ensure!(field(&out, "y")? == (1..=12).rev().collect::<Vec<i64>>());
+    // Two sorts: the last one decides, and it is stable over the first.
+    ensure!(
+        ids(&run(&db, r#"[{"$sort": {"y": -1}}, {"$sort": {"x": 1}}]"#)?)
+            == [10, 5, 11, 6, 1, 12, 7, 2, 8, 3, 9, 4]
+    );
+    // Empty input, empty output.
+    ensure!(run(&db, r#"[{"$match": {"x": 9}}, {"$sort": {"y": 1}}]"#)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sort_callback_break_stops_emitting() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 12)?;
+    let mut bytes = Vec::new();
+    parse_pipeline(r#"[{"$sort": {"y": -1}}]"#, &mut bytes)?;
+    let d = DocumentRef::parse(&bytes)?;
+    let Some(Value::Array(a)) = d.root().get("pipeline") else {
+        anyhow::bail!("no pipeline");
+    };
+    let p = Pipeline::new(a)?;
+    let mut calls = 0;
+    let n = aggregate(&db, "m", &p, |_| {
+        calls += 1;
+        Ok(ControlFlow::Break(()))
+    })?;
+    ensure!(n == 1 && calls == 1);
+    Ok(())
+}
+
+#[test]
+fn sort_sees_open_transaction() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let mut db = filled(&path, 3)?;
+    db.begin()?;
+    db.insert("m", id(9), &doc(9)?)?;
+    ensure!(ids(&run(&db, r#"[{"$sort": {"y": -1}}]"#)?) == [9, 3, 2, 1]);
+    db.abort()?;
+    ensure!(ids(&run(&db, r#"[{"$sort": {"y": -1}}]"#)?) == [3, 2, 1]);
     Ok(())
 }
 

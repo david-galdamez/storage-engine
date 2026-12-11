@@ -59,6 +59,12 @@ pub enum QueryError {
         /// Location of the value.
         path: String,
     },
+    /// A blocking stage needed more than `MAX_STAGE_BYTES` of memory.
+    #[error("Stage {stage} exceeded the memory limit")]
+    MemoryLimit {
+        /// The stage name, for example `$sort`.
+        stage: &'static str,
+    },
     /// Error from the catalog.
     #[error(transparent)]
     Catalog(#[from] CatalogError),
