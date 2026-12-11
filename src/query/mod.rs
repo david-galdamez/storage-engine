@@ -8,6 +8,7 @@ pub mod aggregate;
 pub mod error;
 pub mod exec;
 pub mod filter;
+pub mod group;
 pub mod path;
 pub mod pipeline;
 pub mod plan;

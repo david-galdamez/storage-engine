@@ -177,6 +177,7 @@ fn push(
             cur.n = cur.n.saturating_add(1);
             Ok(ControlFlow::Continue(()))
         }
+        Stage::Group(_) => Ok(ControlFlow::Continue(())),
         Stage::Sort(_) => {
             // The scan buffer is overwritten by the next entry, so the
             // document cannot be borrowed: copy it into the arena.
@@ -267,6 +268,13 @@ fn run(
     mut f: impl FnMut(DocumentRef<'_>) -> Flow,
 ) -> Result<u64, QueryError> {
     let stages = p.stages();
+    // shortcut: `$group` is validated but not executed yet; step 6 removes this.
+    if let Some(i) = stages.iter().position(|s| matches!(s, Stage::Group(_))) {
+        return Err(QueryError::InvalidPipeline {
+            path: format!("{i}.$group"),
+            reason: "$group not supported yet",
+        });
+    }
     // One cur per stage, in a fixed array: no allocation until a stage
     // needs its buffer.
     let mut all: [State; MAX_PIPELINE_STAGES] = std::array::from_fn(|_| State::default());
