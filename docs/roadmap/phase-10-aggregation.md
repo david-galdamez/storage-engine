@@ -174,8 +174,8 @@ Each step is one commit on `feat/aggregation`, in order. Each commit passes
 | 4 | `$sort` | arena, spans, stable sort, `MemoryLimit`; `feat(query): sort aggregation results by any field` | Ch. 1 | Done |
 | 5 | Group accumulators | `Acc` for `$sum`, `$avg`, `$min`, `$max`, `$count`, `Overflow`; `feat(query): add group accumulators` | Graefe, Query Evaluation Techniques | Done |
 | 6 | `$group` | `BTreeMap` keyed by `encode_value`, composite `_id`, `KeyError` mapping; `feat(query): execute group stages` | Graefe, Query Evaluation Techniques | Done |
-| 7 | Naive-model test | proptest against an in-memory model; `test(query): check aggregation against a naive model` | Ch. 4 | Planned |
-| 8 | Index sort | shared rule function, `explain` and executor, `aggregate_index_tests.rs`; `perf(query): use indexes to sort aggregation input` | Ch. 2 and 4 range scans | Planned (droppable) |
+| 7 | Naive-model test | proptest against an in-memory model; `test(query): check aggregation against a naive model` | Ch. 4 | Done |
+| 8 | Index sort | shared rule function, `explain` and executor, `aggregate_index_tests.rs`; `perf(query): use indexes to sort aggregation input` | Ch. 2 and 4 range scans | Done |
 | 9 | REPL | `aggregate <model> <pipeline-json> [explain]`; `feat(repl): add aggregate command` | n/a | Planned |
 | 10 | Docs | ADR 0016 accepted, README sentence and row 10, CLAUDE.md section 9; `docs: close phase 10 aggregation` | n/a | Planned |
 
