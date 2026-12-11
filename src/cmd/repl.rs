@@ -1122,8 +1122,10 @@ mod tests {
         let (_dir, mut db) = open_temp()?;
         run_line("create-model m", &mut db)?;
         let a = inserted_id("insert m '{\"a\":1}'", &mut db)?;
+        // UUID v7 has random low bits: two ids in the same millisecond are
+        // not ordered, so wait for the clock to tick (as `seeded` does).
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let b = inserted_id("insert m '{\"a\":2}'", &mut db)?;
-        // UUID v7 ids grow with time, so scan order is insertion order.
         check_eq(
             &run_line("scan m", &mut db)?.1,
             &format!(
