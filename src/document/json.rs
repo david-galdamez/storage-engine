@@ -70,6 +70,39 @@ pub fn parse_into_mode(
     res.map_err(|e| sink.err.take().unwrap_or(DocumentError::Json(e)))
 }
 
+/// Streams exactly one JSON value of any type into `b` (ADR 0016).
+///
+/// The value goes under the key the caller just wrote with `b.key(..)`. Input goes through the same streaming seed as
+/// [`parse_into_mode`], so `mode`, the depth limit and the builder limits
+/// apply the same way, and no tree is built. Unlike [`parse_into_mode`], a
+/// top-level object here follows `mode`, so in `Extended` mode it may be a
+/// typed form such as `{"$uuid": ...}`.
+///
+/// Trailing input after the value, and empty input, are errors. Call
+/// `finish()` yourself afterwards.
+///
+/// # Errors
+/// `Json` for malformed, empty or over-long input, `TooDeep`, `Extended` for
+/// a malformed extended form in `Extended` mode, and any builder error
+/// (`TooLarge`, `DuplicateKey` from nested objects, ...) unchanged.
+pub fn parse_value_into_mode(
+    input: &str,
+    b: &mut DocumentBuilder<'_>,
+    mode: JsonMode,
+) -> Result<(), DocumentError> {
+    let mut de = serde_json::Deserializer::from_str(input);
+    let mut sink = Sink {
+        b,
+        err: None,
+        mode,
+        scratch: Vec::new(),
+    };
+    let res = ValueSeed(&mut sink)
+        .deserialize(&mut de)
+        .and_then(|()| de.end());
+    res.map_err(|e| sink.err.take().unwrap_or(DocumentError::Json(e)))
+}
+
 /// Convenience: a new builder on `out`, [`parse_into`], then `finish`.
 /// Returns the document length.
 ///
@@ -614,6 +647,93 @@ mod tests {
             let got = float(v)?;
             ensure!(got == want, "{v:?}: got {got}, want {want}");
         }
+        Ok(())
+    }
+
+    /// Parses `input` as the value of key `v` and returns its JSON text.
+    fn one(input: &str, mode: JsonMode) -> Result<String, DocumentError> {
+        let mut out = Vec::new();
+        let mut b = DocumentBuilder::new(&mut out);
+        b.key("v")?;
+        parse_value_into_mode(input, &mut b, mode)?;
+        b.finish()?;
+        let doc = DocumentRef::parse(&out)?;
+        let v = doc.root().get("v").ok_or(DocumentError::Truncated)?;
+        Ok(v.to_string())
+    }
+
+    #[test]
+    fn value_scalars() -> anyhow::Result<()> {
+        let cases = [
+            ("null", "null"),
+            ("true", "true"),
+            ("-7", "-7"),
+            ("1.5", "1.5"),
+            ("\"hi\"", "\"hi\""),
+            ("  42  ", "42"),
+        ];
+        for (input, want) in cases {
+            let got = one(input, JsonMode::Plain)?;
+            ensure!(got == want, "{input}: got {got}, want {want}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn value_containers() -> anyhow::Result<()> {
+        let cases = [
+            ("[]", "[]"),
+            ("[1,[2,3],{\"a\":null}]", "[1,[2,3],{\"a\":null}]"),
+            (
+                "{\"b\":{\"c\":[true]},\"a\":1}",
+                "{\"a\":1,\"b\":{\"c\":[true]}}",
+            ),
+        ];
+        for (input, want) in cases {
+            let got = one(input, JsonMode::Extended)?;
+            ensure!(got == want, "{input}: got {got}, want {want}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn value_rejects_trailing_and_empty() -> anyhow::Result<()> {
+        for input in ["1 2", "[1] x", "{} {}", "", "   "] {
+            ensure!(
+                matches!(one(input, JsonMode::Plain), Err(DocumentError::Json(_))),
+                "{input:?} should be a Json error"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn value_modes() -> anyhow::Result<()> {
+        let id = "{\"$uuid\":\"018f3e5a-0000-7000-8000-000000000001\"}";
+        // Plain: an ordinary object.
+        let plain = one(id, JsonMode::Plain)?;
+        ensure!(plain == id, "plain: {plain}");
+        let mut out = Vec::new();
+        let mut b = DocumentBuilder::new(&mut out);
+        b.key("v")?;
+        parse_value_into_mode(id, &mut b, JsonMode::Plain)?;
+        b.finish()?;
+        let doc = DocumentRef::parse(&out)?;
+        ensure!(matches!(doc.root().get("v"), Some(Value::Object(_))));
+        // Extended: a typed uuid, also at the top level and when nested.
+        let mut out = Vec::new();
+        let mut b = DocumentBuilder::new(&mut out);
+        b.key("v")?;
+        parse_value_into_mode(id, &mut b, JsonMode::Extended)?;
+        b.finish()?;
+        let doc = DocumentRef::parse(&out)?;
+        ensure!(matches!(doc.root().get("v"), Some(Value::Uuid(_))));
+        let nested = format!("[{id}]");
+        ensure!(one(&nested, JsonMode::Extended)? == nested);
+        ensure!(matches!(
+            one("{\"$uuid\":1}", JsonMode::Extended),
+            Err(DocumentError::Extended(_))
+        ));
         Ok(())
     }
 }

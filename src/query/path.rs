@@ -33,6 +33,12 @@ impl<'a> FieldPath<'a> {
         Ok(Self(s))
     }
 
+    /// The path text.
+    #[must_use]
+    pub const fn as_str(&self) -> &'a str {
+        self.0
+    }
+
     /// The segments, in order.
     #[must_use]
     pub fn segments(&self) -> Split<'a, char> {

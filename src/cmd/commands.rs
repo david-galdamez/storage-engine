@@ -53,6 +53,13 @@ pub enum Command {
     },
     /// Print the plan used to run a filter
     Explain { model: String, filter: String },
+    /// Run an aggregation pipeline (a JSON array of stages) and print one
+    /// document per line; add `explain` to print the plan instead
+    Aggregate {
+        model: String,
+        pipeline: String,
+        explain: Option<String>,
+    },
     /// Update every document that matches a filter: `update-many <model>
     /// <filter> <update>` (JSON objects; `$set`, `$unset`, `$inc`)
     UpdateMany {

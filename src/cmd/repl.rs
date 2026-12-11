@@ -11,6 +11,7 @@ use storage_engine_rs::query::{
     self, QueryError,
     exec::{self, FindOptions},
     filter::Filter,
+    pipeline::Pipeline,
     projection::Projection,
     update::Update,
 };
@@ -190,8 +191,13 @@ fn after_command<'l>(line: &'l str, command: &str) -> Option<&'l str> {
 /// no word, or the rest does not start with `{`; the caller then falls back
 /// to the quoted syntax.
 fn raw_args<'l>(line: &'l str, command: &str) -> Option<(&'l str, &'l str)> {
+    raw_args_open(line, command, '{')
+}
+
+/// [`raw_args`] where the raw text starts with `open` (`[` for a pipeline).
+fn raw_args_open<'l>(line: &'l str, command: &str, open: char) -> Option<(&'l str, &'l str)> {
     let (word, json) = take_word(after_command(line, command)?)?;
-    json.starts_with('{').then_some((word, json))
+    json.starts_with(open).then_some((word, json))
 }
 
 /// Like [`raw_args`] for `command <word> <word> <json>`.
@@ -306,6 +312,45 @@ fn run_query(
     Ok(())
 }
 
+/// Runs `aggregate`: prints one extended-JSON line per output document, or
+/// the plan of the head stage when `explain` is set.
+fn run_aggregate(
+    model: &str,
+    pipeline: &str,
+    explain: bool,
+    db: &Database,
+    out: &mut impl Write,
+) -> ReplResult<()> {
+    let mut buf = Vec::new();
+    query::parse_pipeline(pipeline, &mut buf)?;
+    let Some(Value::Array(stages)) = DocumentRef::parse(&buf)?.root().get("pipeline") else {
+        return Err(ReplError::Input(String::from(
+            "a pipeline must be an array",
+        )));
+    };
+    let p = Pipeline::new(stages)?;
+    if explain {
+        query::explain_aggregate(db, model, &p, |plan| writeln!(out, "{plan}"))??;
+        return Ok(());
+    }
+    query::aggregate(db, model, &p, |doc| {
+        writeln!(out, "{doc}").map_err(|e| QueryError::Document(DocumentError::from(e)))?;
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    Ok(())
+}
+
+/// Splits the text after `aggregate <model>` into the pipeline and an
+/// optional trailing `explain` word. A pipeline ends in `]`, so the word
+/// cannot be part of it.
+fn split_explain(rest: &str) -> (&str, bool) {
+    let rest = rest.trim_end();
+    match rest.strip_suffix("explain") {
+        Some(head) if head.ends_with(char::is_whitespace) => (head.trim_end(), true),
+        _ => (rest, false),
+    }
+}
+
 /// Runs `update-many`, `update-one` or `delete-many` on already split
 /// arguments. Updates need a filter and an update; `delete-many` only a filter.
 fn run_write(
@@ -357,6 +402,11 @@ fn raw_response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResu
     if let Some((name, schema)) = raw_args(line, "create-model") {
         db.create_model(name, Some(schema))?;
         writeln!(out, "OK")?;
+        return Ok(true);
+    }
+    if let Some((model, rest)) = raw_args_open(line, "aggregate", '[') {
+        let (pipeline, explain) = split_explain(rest);
+        run_aggregate(model, pipeline, explain, db, out)?;
         return Ok(true);
     }
     for command in ["query", "count", "explain"] {
@@ -426,6 +476,19 @@ fn response(line: &str, db: &mut Database, out: &mut impl Write) -> ReplResult<b
         commands::Command::Explain { model, filter } => {
             run_query("explain", &model, [Some(&filter), None], NO_WORDS, db, out)?;
         }
+        commands::Command::Aggregate {
+            model,
+            pipeline,
+            explain,
+        } => match explain.as_deref() {
+            None => run_aggregate(&model, &pipeline, false, db, out)?,
+            Some("explain") => run_aggregate(&model, &pipeline, true, db, out)?,
+            Some(_) => {
+                return Err(ReplError::Input(String::from(
+                    "wrong arguments for aggregate",
+                )));
+            }
+        },
         commands::Command::UpdateMany {
             model,
             filter,
@@ -786,6 +849,58 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_prints_one_json_line_per_document() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        let out = run_line(
+            "aggregate m [ { \"$match\" : { \"a\" : { \"$gt\" : 1 } } }, { \"$sort\" : { \"a\" : -1 } }, { \"$project\" : { \"a\" : 1, \"_id\" : 0 } } ]",
+            &mut db,
+        )?
+        .1;
+        check_eq(&out, &"{\"a\":4}\n{\"a\":3}\n{\"a\":2}\n")?;
+        let out = run_line(
+            "aggregate m '[{\"$group\":{\"_id\":null,\"n\":{\"$count\":{}},\"s\":{\"$sum\":\"$a\"}}}]'",
+            &mut db,
+        )?
+        .1;
+        check_eq(&out.contains("\"n\":4"), &true)?;
+        check_eq(&out.contains("\"s\":10"), &true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_explain_prints_the_head_plan() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        run_line("create-index m by_a '[\"a\"]'", &mut db)?;
+        check_eq(
+            &run_line("aggregate m [{\"$sort\":{\"a\":1}}] explain", &mut db)?
+                .1
+                .starts_with("IndexScan by_a "),
+            &true,
+        )?;
+        check_eq(
+            &run_line("aggregate m [{\"$limit\":1}] explain", &mut db)?.1,
+            &"CollectionScan\n",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_rejects_bad_input() -> ReplResult<()> {
+        let (_dir, mut db) = seeded()?;
+        for line in [
+            "aggregate m [{\"$bogus\":1}]",
+            "aggregate m [",
+            "aggregate m {\"a\":1}",
+            "aggregate m '[]' nope",
+            "aggregate nope []",
+        ] {
+            let r = run_line(line, &mut db);
+            check_eq(&is_err(&r, |_| true), &true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn query_filter_with_spaces_and_projection() -> ReplResult<()> {
         let (_dir, mut db) = seeded()?;
         let out = run_line("query m { \"a\" : { \"$gt\" : 2 } }", &mut db)?.1;
@@ -1122,8 +1237,10 @@ mod tests {
         let (_dir, mut db) = open_temp()?;
         run_line("create-model m", &mut db)?;
         let a = inserted_id("insert m '{\"a\":1}'", &mut db)?;
+        // UUID v7 has random low bits: two ids in the same millisecond are
+        // not ordered, so wait for the clock to tick (as `seeded` does).
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let b = inserted_id("insert m '{\"a\":2}'", &mut db)?;
-        // UUID v7 ids grow with time, so scan order is insertion order.
         check_eq(
             &run_line("scan m", &mut db)?.1,
             &format!(

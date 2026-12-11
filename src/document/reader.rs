@@ -295,6 +295,7 @@ impl<'a> Iterator for ArrayIter<'a> {
 /// A validated document: a version byte and a root object, borrowed from `'a`.
 #[derive(Debug, Clone, Copy)]
 pub struct DocumentRef<'a> {
+    bytes: &'a [u8],
     root: ObjectRef<'a>,
 }
 
@@ -314,7 +315,16 @@ impl<'a> DocumentRef<'a> {
         }
         check_container(rest, 1, true)?;
         let c = Container::new(rest).ok_or(DocumentError::Truncated)?;
-        Ok(Self { root: ObjectRef(c) })
+        Ok(Self {
+            bytes,
+            root: ObjectRef(c),
+        })
+    }
+
+    /// The encoded bytes this view was parsed from.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
     }
 
     /// The root object.

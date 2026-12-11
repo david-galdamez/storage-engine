@@ -3,6 +3,7 @@
 
 use crate::catalog::CatalogError;
 use crate::document::DocumentError;
+use crate::index::KeyError;
 use crate::storage::btree::error::BTreeError;
 use crate::storage::pager::error::PagerError;
 
@@ -21,6 +22,15 @@ pub enum QueryError {
     #[error("Invalid projection at '{path}': {reason}")]
     InvalidProjection {
         /// Location in the projection.
+        path: String,
+        /// Which rule was broken.
+        reason: &'static str,
+    },
+    /// An aggregation pipeline breaks the rules. `path` locates the stage and
+    /// field, for example `2.$sort.a`.
+    #[error("Invalid pipeline at '{path}': {reason}")]
+    InvalidPipeline {
+        /// Location in the pipeline.
         path: String,
         /// Which rule was broken.
         reason: &'static str,
@@ -50,12 +60,22 @@ pub enum QueryError {
         /// Location of the value.
         path: String,
     },
+    /// A blocking stage needed more than `MAX_STAGE_BYTES` of memory.
+    #[error("Stage {stage} exceeded the memory limit")]
+    MemoryLimit {
+        /// The stage name, for example `$sort`.
+        stage: &'static str,
+    },
     /// Error from the catalog.
     #[error(transparent)]
     Catalog(#[from] CatalogError),
     /// Error from the document layer.
     #[error(transparent)]
     Document(#[from] DocumentError),
+    /// A `$group` `_id` could not be encoded as a key. Never happens for
+    /// valid documents.
+    #[error(transparent)]
+    Key(#[from] KeyError),
     /// Error from the B+Tree.
     #[error(transparent)]
     Engine(#[from] BTreeError),
