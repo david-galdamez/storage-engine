@@ -25,18 +25,16 @@ use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::ops::{ControlFlow, Range};
 
-use super::exec::{choose, read_scan};
+use super::exec::{choose_head, read_scan};
 use super::group::{Acc, eval};
 use super::path::FieldPath;
 use super::pipeline::{Direction as SortDirection, GroupId, GroupSpec, Pipeline, SortSpec, Stage};
 use super::plan::{IndexKeys, Plan};
 use super::{MAX_PIPELINE_STAGES, MAX_STAGE_BYTES, QueryError};
 use crate::catalog::Database;
-use crate::catalog::database::ModelRef;
 use crate::document::order::compare;
 use crate::document::{DocumentBuilder, DocumentError, DocumentRef, ObjectRef, Value};
 use crate::index::encode_value;
-use crate::storage::engine::Direction;
 
 /// What the stages hand to the user callback.
 type Flow = Result<ControlFlow<()>, QueryError>;
@@ -79,6 +77,8 @@ struct State {
     groups: BTreeMap<Vec<u8>, Group>,
     key: Vec<u8>,
     bytes: usize,
+    /// Set on a `$sort` that the scan order replaces: documents pass through.
+    pass: bool,
 }
 
 impl State {
@@ -338,6 +338,7 @@ fn push(
             cur.add_group(spec, doc.root(), max_bytes)?;
             Ok(ControlFlow::Continue(()))
         }
+        Stage::Sort(_) if cur.pass => push(rest, rest_slots, doc, max_bytes, sink),
         Stage::Sort(_) => {
             // The scan buffer is overwritten by the next entry, so the
             // document cannot be borrowed: copy it into the arena.
@@ -381,19 +382,6 @@ fn finish(
         _ => {}
     }
     finish(rest, rest_slots, max_bytes, sink)
-}
-
-/// The plan of the head stage: a `$match` at stage 0 is planned, anything else
-/// scans the whole model (ADR 0016, section 10).
-fn head_plan<'k, 'b: 'k>(
-    stages: &[Stage<'_>],
-    model: &ModelRef<'b>,
-    keys: &'k mut IndexKeys,
-) -> Plan<'k> {
-    match stages.first() {
-        Some(Stage::Match(filter)) => choose(filter, model, None, keys),
-        _ => Plan::CollectionScan,
-    }
 }
 
 /// Runs the pipeline `p` over `model` and calls `f` with each output document.
@@ -455,12 +443,15 @@ fn run(
     let mut buf = Vec::new();
     db.read_model(model, |pager, m| {
         let mut keys = IndexKeys::new();
-        let plan = head_plan(stages, &m, &mut keys);
+        let head = choose_head(stages, &m, &mut keys);
+        if let Some(slot) = head.sort_at.and_then(|i| slots.get_mut(i)) {
+            slot.pass = true;
+        }
         read_scan(
             pager,
             m,
-            plan,
-            Direction::Forward,
+            head.plan,
+            head.direction,
             &mut buf,
             &mut |bytes: &[u8]| {
                 push(
@@ -490,7 +481,7 @@ pub fn explain_aggregate<R>(
 ) -> Result<R, QueryError> {
     db.read_model(model, |_, m| {
         let mut keys = IndexKeys::new();
-        Ok(f(&head_plan(p.stages(), &m, &mut keys)))
+        Ok(f(&choose_head(p.stages(), &m, &mut keys).plan))
     })
 }
 
@@ -501,6 +492,7 @@ mod tests {
     use super::*;
     use crate::document::{Uuid, Value, json};
     use crate::query::parse_pipeline;
+    use crate::storage::engine::Direction;
     use crate::storage::pager::disk::{Pager, PagerOptions};
     use crate::storage::pager::types::PageSize;
     use crate::storage::wal::log::SyncMode;
@@ -652,3 +644,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "aggregate_index_tests.rs"]
+mod index_tests;

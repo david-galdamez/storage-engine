@@ -15,6 +15,7 @@ use std::cell::Cell;
 
 use super::QueryError;
 use super::filter::Filter;
+use super::pipeline::{Direction as SortDirection, Stage};
 use super::plan::{IndexKeys, Plan, plan_with_indexes};
 use super::projection::Projection;
 use super::update::Update;
@@ -64,7 +65,7 @@ fn key_bound(b: &Bound<Uuid>) -> Bound<&[u8]> {
 thread_local! {
     /// Test switch: when set, the planner ignores secondary indexes, so a test
     /// can compare an index plan with a forced scan of the same data.
-    static FORCE_SCAN: Cell<bool> = const { Cell::new(false) };
+    pub(super) static FORCE_SCAN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Plans `filter` with the indexes of `model`. `update` is `Some` for an
@@ -80,6 +81,106 @@ pub(super) fn choose<'k, 'b: 'k>(
         return super::plan::plan(filter);
     }
     plan_with_indexes(filter, &model.index_list(), update, keys)
+}
+
+/// How an aggregation reads its input (ADR 0016, section 11).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeadPlan<'k> {
+    /// What to scan.
+    pub plan: Plan<'k>,
+    /// The scan direction.
+    pub direction: Direction,
+    /// The stage index of a `$sort` that the scan order already satisfies.
+    pub sort_at: Option<usize>,
+}
+
+/// Plans the head of a pipeline: `[$match?] [$sort ...]`. A `$match` at stage 0
+/// is planned like `find`. A `$sort` right after it (or at stage 0) is dropped
+/// when the scan can return the documents in sort order: all keys in the same
+/// direction and either `_id` only, an `IdLookup`, an `IndexScan` whose index
+/// starts with the sort paths, or a full scan that some index with that prefix
+/// can replace. Correct because missing is indexed as null, indexes hold no
+/// arrays (ADR 0014) and index ties are broken by `_id`. The order of ties
+/// may differ from the in-memory sort, which keeps scan order.
+pub(super) fn choose_head<'k, 'b: 'k>(
+    stages: &[Stage<'_>],
+    model: &ModelRef<'b>,
+    keys: &'k mut IndexKeys,
+) -> HeadPlan<'k> {
+    let (filter, sort) = match stages {
+        [Stage::Match(f), Stage::Sort(s), ..] => (Some(f), Some((1, s))),
+        [Stage::Sort(s), ..] => (None, Some((0, s))),
+        [Stage::Match(f), ..] => (Some(f), None),
+        _ => (None, None),
+    };
+    let plan = filter.map_or(Plan::CollectionScan, |f| choose(f, model, None, keys));
+    let kept = HeadPlan {
+        plan,
+        direction: Direction::Forward,
+        sort_at: None,
+    };
+    let Some((at, spec)) = sort else { return kept };
+    #[cfg(test)]
+    if FORCE_SCAN.get() {
+        return kept;
+    }
+    let Some((_, first)) = spec.keys().next() else {
+        return kept;
+    };
+    if spec.keys().any(|(_, d)| d != first) {
+        return kept;
+    }
+    let direction = match first {
+        SortDirection::Asc => Direction::Forward,
+        SortDirection::Desc => Direction::Reverse,
+    };
+    let served = HeadPlan {
+        plan,
+        direction,
+        sort_at: Some(at),
+    };
+    let has_prefix = |ix: &IndexRef<'_>| {
+        let n = spec.keys().count();
+        n <= ix.fields().count()
+            && ix
+                .fields()
+                .zip(spec.keys())
+                .all(|(f, (p, _))| f == p.as_str())
+    };
+    match plan {
+        Plan::IdLookup(_) => HeadPlan {
+            direction: Direction::Forward,
+            ..served
+        },
+        Plan::IdRange { .. } | Plan::CollectionScan
+            if spec.keys().all(|(p, _)| p.as_str() == "_id") =>
+        {
+            served
+        }
+        Plan::IndexScan { index, .. }
+            if model
+                .index_list()
+                .iter()
+                .any(|ix| ix.name() == index && has_prefix(ix)) =>
+        {
+            served
+        }
+        Plan::CollectionScan => {
+            model
+                .index_list()
+                .iter()
+                .find(|ix| has_prefix(ix))
+                .map_or(kept, |ix| HeadPlan {
+                    plan: Plan::IndexScan {
+                        index: ix.name(),
+                        lower: Bound::Unbounded,
+                        upper: Bound::Unbounded,
+                    },
+                    ..served
+                })
+        }
+        _ => kept,
+    }
 }
 
 /// The `_id` at the end of an index key (`enc(fields) ++ _id`).
