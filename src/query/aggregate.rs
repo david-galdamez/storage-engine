@@ -9,6 +9,11 @@
 //! `$sort` blocks too: `push` copies each document into one arena and
 //! `finish` sorts and emits them (ADR 0016, Q7 and Q8).
 //!
+//! `$group` blocks as well: `push` finds the group of each document in a
+//! `BTreeMap` keyed by `index::encode_value` of the `_id` and feeds its
+//! accumulators; `finish` emits one document per group, in `_id` order
+//! (ADR 0016, Q7 and Q9).
+//!
 //! `Break` means "stop sending upstream". A stage returns it when it needs no
 //! more input (`$limit`) or when the sink asked to stop; it travels back up
 //! the chain to `read_scan`, which stops the B+Tree scan. `finish` is separate
@@ -16,35 +21,64 @@
 //! still emits (`[$limit 2, $count]` counts 2).
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::ops::{ControlFlow, Range};
 
 use super::exec::{choose, read_scan};
+use super::group::{Acc, eval};
 use super::path::FieldPath;
-use super::pipeline::{Direction as SortDirection, Pipeline, SortSpec, Stage};
+use super::pipeline::{Direction as SortDirection, GroupId, GroupSpec, Pipeline, SortSpec, Stage};
 use super::plan::{IndexKeys, Plan};
 use super::{MAX_PIPELINE_STAGES, MAX_STAGE_BYTES, QueryError};
 use crate::catalog::Database;
 use crate::catalog::database::ModelRef;
 use crate::document::order::compare;
-use crate::document::{DocumentBuilder, DocumentError, DocumentRef, Value};
+use crate::document::{DocumentBuilder, DocumentError, DocumentRef, ObjectRef, Value};
+use crate::index::encode_value;
 use crate::storage::engine::Direction;
 
 /// What the stages hand to the user callback.
 type Flow = Result<ControlFlow<()>, QueryError>;
 
-/// Per-stage cur: a counter, a reused output buffer and the `$sort` arena.
+/// Fixed bytes charged per `$group` group, on top of its key, `_id` document
+/// and accumulators (map node and `Vec` headers, approximately).
+const GROUP_OVERHEAD: usize = 128;
+
+/// One `$group` group (ADR 0016, Q7): the first-seen `_id` as a
+/// mini-document `{"_id": v}` and one accumulator per output.
+#[derive(Debug)]
+struct Group {
+    id: Vec<u8>,
+    accs: Vec<Acc>,
+}
+
+/// Bytes held by a `$min` or `$max` extreme.
+const fn held_bytes(acc: &Acc) -> usize {
+    match acc {
+        Acc::Min(Some(b)) | Acc::Max(Some(b)) => b.len(),
+        _ => 0,
+    }
+}
+
+/// Per-stage cur: a counter, a reused output buffer, the `$sort` arena and
+/// the `$group` map.
 ///
 /// `n` is the documents skipped (`$skip`), passed (`$limit`) or counted
-/// (`$count`). `buf` holds the projected or `$count` output document.
-/// `arena` and `spans` hold the documents `$sort` has collected: the bytes
-/// of document `i` are `arena[spans[i]]`.
+/// (`$count`). `buf` holds the projected, `$count` or `$group` output
+/// document (and, while `$group` runs, the `_id` mini-document). `arena` and
+/// `spans` hold the documents `$sort` has collected: the bytes of document
+/// `i` are `arena[spans[i]]`. `groups` maps the encoded `_id` to its group,
+/// `key` is the scratch for that encoding and `bytes` the approximate size.
 #[derive(Debug, Default)]
 struct State {
     n: u64,
     buf: Vec<u8>,
     arena: Vec<u8>,
     spans: Vec<Range<usize>>,
+    groups: BTreeMap<Vec<u8>, Group>,
+    key: Vec<u8>,
+    bytes: usize,
 }
 
 impl State {
@@ -69,6 +103,129 @@ impl State {
         self.spans.push(start..end);
         Ok(())
     }
+
+    /// Adds `n` bytes to the `$group` size, or fails over `max_bytes`.
+    const fn charge(&mut self, n: usize, max_bytes: usize) -> Result<(), QueryError> {
+        match self.bytes.checked_add(n) {
+            Some(total) if total <= max_bytes => {
+                self.bytes = total;
+                Ok(())
+            }
+            _ => Err(QueryError::MemoryLimit { stage: "$group" }),
+        }
+    }
+
+    /// Puts `doc` in its group, creating the group on first sight, and feeds
+    /// the accumulators.
+    ///
+    /// The `_id` is built as a mini-document `{"_id": v}` in `buf`: a scalar
+    /// expression (missing is null) or, for a composite `_id`, an object of
+    /// the evaluated fields (a missing field is omitted). The group key is
+    /// `encode_value` of that `_id` value; the builder sorts object keys, so
+    /// the key does not depend on the order they were written.
+    fn add_group(
+        &mut self,
+        spec: &GroupSpec<'_>,
+        doc: ObjectRef<'_>,
+        max_bytes: usize,
+    ) -> Result<(), QueryError> {
+        let Some(id) = spec.id() else {
+            return Err(QueryError::InvalidPipeline {
+                path: "$group._id".to_owned(),
+                reason: "missing _id",
+            });
+        };
+        self.buf.clear();
+        let mut b = DocumentBuilder::new(&mut self.buf);
+        b.key("_id")?;
+        match id {
+            GroupId::Single(expr) => match eval(expr, doc) {
+                Some(v) => b.value(v)?,
+                None => b.null()?,
+            },
+            GroupId::Composite(fields) => {
+                b.begin_object()?;
+                for (name, expr) in GroupSpec::id_fields(fields) {
+                    if let Some(v) = eval(expr, doc) {
+                        b.key(name)?;
+                        b.value(v)?;
+                    }
+                }
+                b.end()?;
+            }
+        }
+        b.finish()?;
+        let mini = DocumentRef::parse(&self.buf)?;
+        let id_value = mini.root().get("_id").ok_or(DocumentError::Truncated)?;
+        self.key.clear();
+        encode_value(id_value, &mut self.key)?;
+
+        if !self.groups.contains_key(self.key.as_slice()) {
+            let accs: Vec<Acc> = spec.outputs().map(|(_, kind, _)| Acc::new(kind)).collect();
+            let cost = accs
+                .len()
+                .checked_mul(size_of::<Acc>())
+                .and_then(|a| a.checked_add(self.key.len()))
+                .and_then(|a| a.checked_add(self.buf.len()))
+                .and_then(|a| a.checked_add(GROUP_OVERHEAD));
+            self.charge(cost.unwrap_or(usize::MAX), max_bytes)?;
+            // Owned copies: the group outlives the scan buffer (ADR 0016, Q7).
+            self.groups.insert(
+                self.key.clone(),
+                Group {
+                    id: self.buf.clone(),
+                    accs,
+                },
+            );
+        }
+        let group = self.groups.get_mut(self.key.as_slice()).ok_or_else(|| {
+            QueryError::InvalidPipeline {
+                path: "$group".to_owned(),
+                reason: "group not found",
+            }
+        })?;
+        let mut grown = 0usize;
+        let mut shrunk = 0usize;
+        for ((name, _, expr), acc) in spec.outputs().zip(group.accs.iter_mut()) {
+            let before = held_bytes(acc);
+            acc.add(expr.and_then(|e| eval(e, doc)), name)?;
+            let after = held_bytes(acc);
+            grown = grown.saturating_add(after.saturating_sub(before));
+            shrunk = shrunk.saturating_add(before.saturating_sub(after));
+        }
+        self.bytes = self.bytes.saturating_sub(shrunk);
+        self.charge(grown, max_bytes)
+    }
+}
+
+/// Emits one document per `$group` group, in `_id` order, and pushes it
+/// downstream. Stops at `Break`.
+fn flush_group(
+    spec: &GroupSpec<'_>,
+    cur: &mut State,
+    rest: &[Stage<'_>],
+    rest_slots: &mut [State],
+    max_bytes: usize,
+    sink: &mut impl FnMut(DocumentRef<'_>) -> Flow,
+) -> Result<(), QueryError> {
+    for group in cur.groups.values() {
+        let held = DocumentRef::parse(&group.id)?;
+        let id_value = held.root().get("_id").ok_or(DocumentError::Truncated)?;
+        cur.buf.clear();
+        let mut b = DocumentBuilder::new(&mut cur.buf);
+        b.key("_id")?;
+        b.value(id_value)?;
+        for ((name, _, _), acc) in spec.outputs().zip(&group.accs) {
+            b.key(name)?;
+            acc.write(&mut b)?;
+        }
+        b.finish()?;
+        let out = DocumentRef::parse(&cur.buf)?;
+        if push(rest, rest_slots, out, max_bytes, sink)?.is_break() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Compares two documents by the sort keys, in priority order. Missing sorts
@@ -177,7 +334,10 @@ fn push(
             cur.n = cur.n.saturating_add(1);
             Ok(ControlFlow::Continue(()))
         }
-        Stage::Group(_) => Ok(ControlFlow::Continue(())),
+        Stage::Group(spec) => {
+            cur.add_group(spec, doc.root(), max_bytes)?;
+            Ok(ControlFlow::Continue(()))
+        }
         Stage::Sort(_) => {
             // The scan buffer is overwritten by the next entry, so the
             // document cannot be borrowed: copy it into the arena.
@@ -217,6 +377,7 @@ fn finish(
             )?;
         }
         Stage::Sort(spec) => flush_sort(spec, cur, rest, rest_slots, max_bytes, sink)?,
+        Stage::Group(spec) => flush_group(spec, cur, rest, rest_slots, max_bytes, sink)?,
         _ => {}
     }
     finish(rest, rest_slots, max_bytes, sink)
@@ -246,8 +407,9 @@ fn head_plan<'k, 'b: 'k>(
 /// section 14).
 ///
 /// # Errors
-/// `MemoryLimit` when a `$sort` holds more than `MAX_STAGE_BYTES` (nothing is
-/// emitted by that stage), `Catalog` (for example `ModelNotFound`), `Engine`
+/// `MemoryLimit` when a `$sort` or `$group` holds more than `MAX_STAGE_BYTES`
+/// (nothing is emitted by that stage), `Key` (an `_id` that cannot be
+/// encoded, never for valid documents), `Catalog` (for example `ModelNotFound`), `Engine`
 /// or `Document` (a corrupt document, or an output over the size limit), or
 /// any error returned by `f`.
 pub fn aggregate(
@@ -268,19 +430,12 @@ fn run(
     mut f: impl FnMut(DocumentRef<'_>) -> Flow,
 ) -> Result<u64, QueryError> {
     let stages = p.stages();
-    // shortcut: `$group` is validated but not executed yet; step 6 removes this.
-    if let Some(i) = stages.iter().position(|s| matches!(s, Stage::Group(_))) {
-        return Err(QueryError::InvalidPipeline {
-            path: format!("{i}.$group"),
-            reason: "$group not supported yet",
-        });
-    }
     // One cur per stage, in a fixed array: no allocation until a stage
     // needs its buffer.
     let mut all: [State; MAX_PIPELINE_STAGES] = std::array::from_fn(|_| State::default());
     let slots = all
         .get_mut(..stages.len())
-        .ok_or(QueryError::InvalidPipeline {
+        .ok_or_else(|| QueryError::InvalidPipeline {
             path: String::new(),
             reason: "too many stages",
         })?;
@@ -459,6 +614,37 @@ mod tests {
         );
         ensure!(calls == 0);
         // The same pipeline fits under the real limit.
+        let n = run(&db, "m", &p, MAX_STAGE_BYTES, |_| {
+            Ok(ControlFlow::Continue(()))
+        })?;
+        ensure!(n == 20);
+        Ok(())
+    }
+
+    #[test]
+    fn group_memory_limit_emits_nothing() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = filled(dir.path(), 20)?;
+        let mut bytes = Vec::new();
+        parse_pipeline(
+            r#"[{"$group": {"_id": "$x", "s": {"$sum": 1}}}]"#,
+            &mut bytes,
+        )?;
+        let doc = DocumentRef::parse(&bytes)?;
+        let Some(Value::Array(a)) = doc.root().get("pipeline") else {
+            anyhow::bail!("no pipeline");
+        };
+        let p = Pipeline::new(a)?;
+        let mut calls = 0;
+        let r = run(&db, "m", &p, 200, |_| {
+            calls += 1;
+            Ok(ControlFlow::Continue(()))
+        });
+        ensure!(
+            matches!(r, Err(QueryError::MemoryLimit { stage: "$group" })),
+            "{r:?}"
+        );
+        ensure!(calls == 0);
         let n = run(&db, "m", &p, MAX_STAGE_BYTES, |_| {
             Ok(ControlFlow::Continue(()))
         })?;

@@ -495,3 +495,332 @@ fn head_match_uses_an_index() -> Result<()> {
     ensure!(by_id.starts_with("IdLookup"), "{by_id}");
     Ok(())
 }
+
+// ---- $group (phase 10, step 6) ----
+
+/// Runs `text` on `m` and returns each output document as compact JSON.
+fn texts(db: &Database, text: &str) -> Result<Vec<String>> {
+    let mut bytes = Vec::new();
+    parse_pipeline(text, &mut bytes)?;
+    let d = DocumentRef::parse(&bytes)?;
+    let Some(Value::Array(a)) = d.root().get("pipeline") else {
+        anyhow::bail!("no pipeline");
+    };
+    let p = Pipeline::new(a)?;
+    let mut out = Vec::new();
+    aggregate(db, "m", &p, |doc| {
+        let mut s = String::new();
+        let written = json::write_object(&mut s, doc.root());
+        if written.is_err() {
+            return Err(QueryError::InvalidPipeline {
+                path: String::new(),
+                reason: "render failed",
+            });
+        }
+        out.push(s);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(out)
+}
+
+/// Like `texts`, but the pipeline must fail.
+fn fails(db: &Database, text: &str) -> Result<QueryError> {
+    let mut bytes = Vec::new();
+    parse_pipeline(text, &mut bytes)?;
+    let d = DocumentRef::parse(&bytes)?;
+    let Some(Value::Array(a)) = d.root().get("pipeline") else {
+        anyhow::bail!("no pipeline");
+    };
+    let p = Pipeline::new(a)?;
+    match aggregate(db, "m", &p, |_| Ok(ControlFlow::Continue(()))) {
+        Err(e) => Ok(e),
+        Ok(_) => anyhow::bail!("expected an error"),
+    }
+}
+
+fn sales(path: &std::path::Path) -> Result<Database> {
+    with_docs(
+        path,
+        &[
+            (1, r#"{"city":"b","year":1,"n":10}"#),
+            (2, r#"{"city":"a","year":1,"n":20}"#),
+            (3, r#"{"city":"b","year":2,"n":30}"#),
+            (4, r#"{"city":"a","year":1,"n":40}"#),
+            (5, r#"{"year":2,"n":50}"#),
+        ],
+    )
+}
+
+#[test]
+fn group_scalar_id_with_every_accumulator() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = sales(&path)?;
+    let got = texts(
+        &db,
+        r#"[{"$group": {"_id": "$city", "s": {"$sum": "$n"}, "a": {"$avg": "$n"},
+            "lo": {"$min": "$n"}, "hi": {"$max": "$n"}, "c": {"$count": {}}}}]"#,
+    )?;
+    // Ascending by `_id`: null (the document without a city) first.
+    ensure!(
+        got == [
+            r#"{"_id":null,"a":50.0,"c":1,"hi":50,"lo":50,"s":50}"#,
+            r#"{"_id":"a","a":30.0,"c":2,"hi":40,"lo":20,"s":60}"#,
+            r#"{"_id":"b","a":20.0,"c":2,"hi":30,"lo":10,"s":40}"#,
+        ],
+        "{got:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn group_composite_id_omits_missing_fields() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = sales(&path)?;
+    let got = texts(
+        &db,
+        r#"[{"$group": {"_id": {"c": "$city", "y": "$year"}, "k": {"$sum": 1}}}]"#,
+    )?;
+    // Document 5 has no city: its `_id` is `{"y": 2}`. Objects compare by
+    // their sorted entries, so `{"c":..}` sorts before `{"y":..}`.
+    ensure!(
+        got == [
+            r#"{"_id":{"c":"a","y":1},"k":2}"#,
+            r#"{"_id":{"c":"b","y":1},"k":1}"#,
+            r#"{"_id":{"c":"b","y":2},"k":1}"#,
+            r#"{"_id":{"y":2},"k":1}"#,
+        ],
+        "{got:?}"
+    );
+    // Writing the fields in another order gives the same groups.
+    let swapped = texts(
+        &db,
+        r#"[{"$group": {"_id": {"y": "$year", "c": "$city"}, "k": {"$sum": 1}}}]"#,
+    )?;
+    ensure!(swapped == got, "{swapped:?}");
+    Ok(())
+}
+
+#[test]
+fn group_null_and_missing_id() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = sales(&path)?;
+    let all = texts(&db, r#"[{"$group": {"_id": null, "s": {"$sum": "$n"}}}]"#)?;
+    ensure!(all == [r#"{"_id":null,"s":150}"#], "{all:?}");
+    let missing = texts(&db, r#"[{"$group": {"_id": "$nope", "k": {"$sum": 1}}}]"#)?;
+    ensure!(missing == [r#"{"_id":null,"k":5}"#], "{missing:?}");
+    let constant = texts(&db, r#"[{"$group": {"_id": 7, "k": {"$count": {}}}}]"#)?;
+    ensure!(constant == [r#"{"_id":7,"k":5}"#], "{constant:?}");
+    Ok(())
+}
+
+#[test]
+fn group_equal_numbers_share_a_group_and_keep_the_first_id() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = with_docs(
+        &path,
+        &[
+            (1, r#"{"k":1}"#),
+            (2, r#"{"k":1.0}"#),
+            (3, r#"{"k":0.0}"#),
+            (4, r#"{"k":-0.0}"#),
+            (5, r#"{"k":0}"#),
+            (6, r#"{"k":2}"#),
+        ],
+    )?;
+    let got = texts(&db, r#"[{"$group": {"_id": "$k", "c": {"$count": {}}}}]"#)?;
+    // 1 and 1.0 together (first seen: 1); -0.0, 0.0 and 0 together (first
+    // seen in scan order: 0.0, by `_id` order of the documents).
+    ensure!(got.len() == 3, "{got:?}");
+    ensure!(
+        got.first().is_some_and(|s| s.ends_with(r#""c":3}"#)),
+        "{got:?}"
+    );
+    ensure!(
+        got.get(1) == Some(&r#"{"_id":1,"c":2}"#.to_owned()),
+        "{got:?}"
+    );
+    ensure!(
+        got.get(2) == Some(&r#"{"_id":2,"c":1}"#.to_owned()),
+        "{got:?}"
+    );
+    Ok(())
+}
+
+/// Inserts `{"_id": id(n), "k": <value written by f>}`.
+fn insert_k(
+    db: &mut Database,
+    n: u8,
+    f: impl FnOnce(&mut DocumentBuilder<'_>) -> Result<(), storage_engine_rs::document::DocumentError>,
+) -> Result<()> {
+    let mut buf = Vec::new();
+    let mut b = DocumentBuilder::new(&mut buf);
+    b.key("_id")?;
+    b.uuid(id(n))?;
+    b.key("k")?;
+    f(&mut b)?;
+    b.finish()?;
+    db.insert("m", id(n), &buf)?;
+    Ok(())
+}
+
+#[test]
+fn group_key_facts_about_nan_and_large_integers() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let mut db = Database::from_pager(new_pager(&path)?)?;
+    db.create_model("m", None)?;
+    // Two NaNs (different payload bits), then ints that a plain f64 cast would
+    // merge with their neighbours.
+    insert_k(&mut db, 1, |b| b.float64(f64::NAN))?;
+    insert_k(&mut db, 2, |b| {
+        b.float64(f64::from_bits(0x7ff8_0000_0000_0001))
+    })?;
+    insert_k(&mut db, 3, |b| b.int64(i64::MAX))?;
+    insert_k(&mut db, 4, |b| b.float64(9.223_372_036_854_776e18))?;
+    insert_k(&mut db, 5, |b| b.int64(i64::MIN))?;
+    insert_k(&mut db, 6, |b| b.float64(-9.223_372_036_854_776e18))?;
+    insert_k(&mut db, 7, |b| b.int64((1 << 53) + 1))?;
+    insert_k(&mut db, 8, |b| b.float64(9_007_199_254_740_992.0))?;
+    insert_k(&mut db, 9, |b| b.int64(1 << 53))?;
+    let got = texts(&db, r#"[{"$group": {"_id": "$k", "c": {"$count": {}}}}]"#)?;
+    // NaN sorts below every number and equals itself in `order::compare`, and
+    // `encode_value` writes every NaN as one byte, so all NaNs group together.
+    // i64::MIN equals -2^63 (float) and groups with it; i64::MAX is below 2^63
+    // (float), so it stays apart; 2^53 + 1 is not 2^53; 2^53 (int) equals the
+    // float 2^53. Groups: NaN(2), MIN(2), 2^53(2), 2^53+1(1), MAX(1), 2^63(1).
+    ensure!(got.len() == 6, "{got:?}");
+    let counts: Vec<&str> = got
+        .iter()
+        .filter_map(|s| s.rsplit(r#""c":"#).next())
+        .collect();
+    ensure!(counts == ["2}", "2}", "2}", "1}", "1}", "1}"], "{got:?}");
+    Ok(())
+}
+
+#[test]
+fn group_by_arrays_and_objects() -> Result<()> {
+    // Objects sort before arrays in the total order (`order::compare`).
+    let (_d, path) = temp_db()?;
+    let mut db = Database::from_pager(new_pager(&path)?)?;
+    db.create_model("m", None)?;
+    insert_k(&mut db, 1, |b| {
+        b.begin_array()?;
+        b.int64(1)?;
+        b.int64(2)?;
+        b.end()
+    })?;
+    insert_k(&mut db, 2, |b| {
+        b.begin_array()?;
+        b.float64(1.0)?;
+        b.int64(2)?;
+        b.end()
+    })?;
+    insert_k(&mut db, 3, |b| {
+        b.begin_array()?;
+        b.int64(2)?;
+        b.int64(1)?;
+        b.end()
+    })?;
+    insert_k(&mut db, 4, |b| {
+        b.begin_object()?;
+        b.key("a")?;
+        b.int64(1)?;
+        b.end()
+    })?;
+    insert_k(&mut db, 5, |b| {
+        b.begin_object()?;
+        b.key("a")?;
+        b.float64(1.0)?;
+        b.end()
+    })?;
+    let got = texts(&db, r#"[{"$group": {"_id": "$k", "c": {"$count": {}}}}]"#)?;
+    ensure!(
+        got == [
+            r#"{"_id":{"a":1},"c":2}"#,
+            r#"{"_id":[1,2],"c":2}"#,
+            r#"{"_id":[2,1],"c":1}"#,
+        ],
+        "{got:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn group_sum_counts_and_overflows() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = sales(&path)?;
+    let got = texts(&db, r#"[{"$group": {"_id": "$year", "k": {"$sum": 1}}}]"#)?;
+    ensure!(
+        got == [r#"{"_id":1,"k":3}"#, r#"{"_id":2,"k":2}"#],
+        "{got:?}"
+    );
+    let (_d2, path2) = temp_db()?;
+    let big = with_docs(
+        &path2,
+        &[(1, r#"{"n":9223372036854775807}"#), (2, r#"{"n":1}"#)],
+    )?;
+    match fails(
+        &big,
+        r#"[{"$group": {"_id": null, "total": {"$sum": "$n"}}}]"#,
+    )? {
+        QueryError::Overflow { path } => ensure!(path == "total"),
+        other => anyhow::bail!("{other:?}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn group_finishes_after_a_limit_and_feeds_later_stages() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = sales(&path)?;
+    let first = texts(
+        &db,
+        r#"[{"$group": {"_id": "$year", "k": {"$sum": 1}}}, {"$limit": 1}]"#,
+    )?;
+    ensure!(first == [r#"{"_id":1,"k":3}"#], "{first:?}");
+    let after_sort = texts(
+        &db,
+        r#"[{"$sort": {"n": 1}}, {"$limit": 2}, {"$group": {"_id": null, "s": {"$sum": "$n"}}}]"#,
+    )?;
+    ensure!(after_sort == [r#"{"_id":null,"s":30}"#], "{after_sort:?}");
+    let sorted = texts(
+        &db,
+        r#"[{"$match": {"n": {"$gte": 20}}},
+            {"$group": {"_id": "$city", "s": {"$sum": "$n"}}},
+            {"$sort": {"s": -1}}]"#,
+    )?;
+    ensure!(
+        sorted
+            == [
+                r#"{"_id":"a","s":60}"#,
+                r#"{"_id":null,"s":50}"#,
+                r#"{"_id":"b","s":30}"#,
+            ],
+        "{sorted:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn group_empty_input_emits_nothing() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = sales(&path)?;
+    let none = texts(
+        &db,
+        r#"[{"$match": {"n": {"$gt": 1000}}}, {"$group": {"_id": null, "k": {"$sum": 1}}}]"#,
+    )?;
+    ensure!(none.is_empty(), "{none:?}");
+    Ok(())
+}
+
+#[test]
+fn group_sees_open_transaction() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let mut db = sales(&path)?;
+    let q = r#"[{"$group": {"_id": null, "k": {"$sum": 1}}}]"#;
+    db.begin()?;
+    db.insert("m", id(9), &doc(9)?)?;
+    ensure!(texts(&db, q)? == [r#"{"_id":null,"k":6}"#]);
+    db.abort()?;
+    ensure!(texts(&db, q)? == [r#"{"_id":null,"k":5}"#]);
+    Ok(())
+}

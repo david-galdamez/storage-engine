@@ -3,6 +3,7 @@
 
 use crate::catalog::CatalogError;
 use crate::document::DocumentError;
+use crate::index::KeyError;
 use crate::storage::btree::error::BTreeError;
 use crate::storage::pager::error::PagerError;
 
@@ -71,6 +72,10 @@ pub enum QueryError {
     /// Error from the document layer.
     #[error(transparent)]
     Document(#[from] DocumentError),
+    /// A `$group` `_id` could not be encoded as a key. Never happens for
+    /// valid documents.
+    #[error(transparent)]
+    Key(#[from] KeyError),
     /// Error from the B+Tree.
     #[error(transparent)]
     Engine(#[from] BTreeError),
