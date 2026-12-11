@@ -1,6 +1,6 @@
 # 0016. Aggregation pipeline
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-09
 
 ## Context
@@ -287,3 +287,23 @@ the pipeline against a naive in-memory model, using `order::identical`.
   accumulators, `$regex` and `$elemMatch`, spill to disk, top-k sort,
   pre-encoded sort keys, mixed-direction index sort, writing stages, and a
   `sort` option on `find`.
+
+## Amendments
+
+### Amendment 1: implementation notes (Phase 10)
+
+- `explain_aggregate` and the REPL `aggregate ... explain` print only the plan
+  of the head stage (`Plan` line), not the planned stages line with the sort
+  marked `memory`, `index` or `removed`. The index sort is visible only
+  through the `IndexScan` plan.
+- The shared rule function is `choose_head` in `query/exec.rs`. It returns a
+  `HeadPlan { plan, direction, sort_at }`. A `$sort` that the scan order
+  replaces is not removed from the stage list: its state is marked as a
+  pass-through, so stage indexes stay stable.
+- With an index sort, ties come in index order (then `_id`), while the in-memory
+  sort keeps scan order. Tie order is unspecified; the tests compare only the
+  sort keys.
+- `FORCE_SCAN` also disables the index sort, so a forced scan is the in-memory
+  baseline.
+- The REPL has no stages line, and `explain` accepts only a trailing `explain`
+  word (or the quoted form).

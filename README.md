@@ -92,9 +92,9 @@ to write:
 { "address.city": { "$ne": null } }
 ```
 
-Aggregations (`$match`, `$group`, `$sort`, `$project`, ...) are planned for
-Phase 10. Sorting by any field other than `_id`, `$regex` and `$elemMatch` are
-not supported yet.
+Aggregations are available through `aggregate` (see
+[Aggregation](#aggregation)). `$regex` and `$elemMatch` are planned after
+Phase 10.
 
 ### Updates
 
@@ -231,7 +231,7 @@ implementations (for example an LSM-Tree) can be tried later.
 | 7     | [Query engine: JSON filters, projections and partial updates](docs/roadmap/phase-7-query.md) | Done        |
 | 8     | [Secondary indexes: single-field, compound, unique, index scans](docs/roadmap/phase-8-indexes.md) | Done        |
 | 9     | [ACID transactions: multi-document, serializable, one database-level lock](docs/roadmap/phase-9-transactions.md) | Done        |
-| 10    | [Aggregation pipeline: $match, $project, $sort, $skip, $limit, $count, $group](docs/roadmap/phase-10-aggregation.md) | In progress |
+| 10    | [Aggregation pipeline: $match, $project, $sort, $skip, $limit, $count, $group](docs/roadmap/phase-10-aggregation.md) | Done |
 | 11    | Async TCP server (tokio), binary wire protocol, separate client binary    | Planned     |
 | 12    | Vector tables with an approximate nearest-neighbor index (e.g. HNSW)      | Future      |
 
@@ -264,6 +264,7 @@ $ scan <model>
 $ query <model> [<filter>] [<projection>] [skip N] [limit N] [reverse]
 $ count <model> [<filter>]
 $ explain <model> <filter>
+$ aggregate <model> <pipeline> [explain]
 $ create-index <model> <name> <json-array-of-paths> [unique]
 $ drop-index <model> <name>
 $ indexes <model>
@@ -309,6 +310,24 @@ IdLookup <uuid>
 
 When the JSON starts with `{`, the rest of the line is taken as raw JSON, so
 `insert users {"a": 1}` needs no quoting; `insert users '{...}'` also works.
+
+### Aggregation
+
+`aggregate <model> <pipeline> [explain]` runs a pipeline (a JSON array of
+stages, extended JSON input) and prints one JSON line per output document.
+Stages: `$match`, `$project`, `$skip`, `$limit`, `$sort`, `$count` and `$group`
+(accumulators `$sum`, `$avg`, `$min`, `$max`, `$count`). `$sort` takes one key
+as an object and several keys as an array of objects. A `$match` at stage 0 uses
+indexes like `query`, and a `$sort` over an indexed field (or `_id`) is served
+by the index when all keys share one direction. `$sort` and `$group` hold their
+input in memory, up to 100 MiB each. `explain` prints the plan of the head
+stage. Differences from MongoDB: group output is ordered by `_id`, field
+references do not fan out over arrays, and `$unwind` is not supported.
+
+```
+$ aggregate users [{"$match":{"age":{"$gt":18}}},{"$group":{"_id":"$city","n":{"$count":{}}}}]
+{"_id":"Lima","n":3}
+```
 
 `create-index users by_age '["age"]'` builds an index over the given paths
 (a JSON array of strings, quoted so the shell-style split keeps it whole); add
