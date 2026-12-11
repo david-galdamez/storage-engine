@@ -4,6 +4,7 @@
 //! above `catalog` and does not change the pager, the WAL, the node format,
 //! the document format or the `StorageEngine` trait.
 
+pub mod aggregate;
 pub mod error;
 pub mod exec;
 pub mod filter;
@@ -13,6 +14,7 @@ pub mod plan;
 pub mod projection;
 pub mod update;
 
+pub use aggregate::{aggregate, explain_aggregate};
 pub use error::QueryError;
 pub use pipeline::Pipeline;
 

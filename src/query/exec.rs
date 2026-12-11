@@ -69,7 +69,7 @@ thread_local! {
 
 /// Plans `filter` with the indexes of `model`. `update` is `Some` for an
 /// update, which must skip the indexes it changes (ADR 0014, decision 9).
-fn choose<'k, 'b: 'k>(
+pub(super) fn choose<'k, 'b: 'k>(
     filter: &Filter<'_>,
     model: &ModelRef<'b>,
     update: Option<&Update<'_>>,
@@ -92,7 +92,11 @@ fn index_key_id(key: &[u8]) -> Result<[u8; ID_LEN], CatalogError> {
 }
 
 /// Opens the tree of the planned index `name`.
-fn index_tree(pager: &Pager, model: &ModelRef<'_>, name: &str) -> Result<BTree, QueryError> {
+pub(super) fn index_tree(
+    pager: &Pager,
+    model: &ModelRef<'_>,
+    name: &str,
+) -> Result<BTree, QueryError> {
     let ix = model
         .index_list()
         .into_iter()
@@ -102,7 +106,7 @@ fn index_tree(pager: &Pager, model: &ModelRef<'_>, name: &str) -> Result<BTree, 
 }
 
 /// Reads the document of an index entry into `buf` (cleared first).
-fn load_indexed(
+pub(super) fn load_indexed(
     pager: &Pager,
     model: &ModelRef<'_>,
     index_key: &[u8],
@@ -119,7 +123,7 @@ fn load_indexed(
 /// Feeds `visit` the bytes of each candidate document of `plan`, in plan
 /// order, until it breaks. The index cursor and the document lookups both
 /// borrow the pager, so no re-seek is needed.
-fn read_scan(
+pub(super) fn read_scan(
     pager: &Pager,
     model: ModelRef<'_>,
     plan: Plan<'_>,

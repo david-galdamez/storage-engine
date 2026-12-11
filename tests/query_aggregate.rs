@@ -1,0 +1,330 @@
+//! Tests for `aggregate` and `explain_aggregate`, streaming stages (phase 10,
+//! step 3; ADR 0016). Page size is 512 bytes.
+
+#[path = "support/db.rs"]
+mod db;
+
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+
+use anyhow::{Result, ensure};
+use db::{new_pager, temp_db};
+use storage_engine_rs::catalog::{CatalogError, Database};
+use storage_engine_rs::document::{DocumentBuilder, DocumentRef, Uuid, Value, json};
+use storage_engine_rs::query::pipeline::Pipeline;
+use storage_engine_rs::query::{QueryError, aggregate, explain_aggregate, parse_pipeline};
+
+const fn id(n: u8) -> Uuid {
+    Uuid::from_bytes([n; 16])
+}
+
+fn doc(n: u8) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut b = DocumentBuilder::new(&mut buf);
+    b.key("_id")?;
+    b.uuid(id(n))?;
+    json::parse_into(&format!(r#"{{"x":{},"y":{}}}"#, n % 5, n), &mut b)?;
+    b.finish()?;
+    Ok(buf)
+}
+
+/// A database with model `m` holding documents 1..=`n`.
+fn filled(path: &std::path::Path, n: u8) -> Result<Database> {
+    let mut db = Database::from_pager(new_pager(path)?)?;
+    db.create_model("m", None)?;
+    for k in 1..=n {
+        db.insert("m", id(k), &doc(k)?)?;
+    }
+    Ok(db)
+}
+
+/// An output document: its `_id` byte (0 if absent) and its int64 fields.
+struct Row {
+    id: u8,
+    ints: BTreeMap<String, i64>,
+}
+
+/// Runs `text` on `model` and returns the output documents.
+fn run_on(db: &Database, model: &str, text: &str) -> Result<Vec<Row>> {
+    let mut bytes = Vec::new();
+    parse_pipeline(text, &mut bytes)?;
+    let d = DocumentRef::parse(&bytes)?;
+    let Some(Value::Array(a)) = d.root().get("pipeline") else {
+        anyhow::bail!("no pipeline");
+    };
+    let p = Pipeline::new(a)?;
+    let mut out = Vec::new();
+    let n = aggregate(db, model, &p, |doc| {
+        out.push(Row {
+            id: doc.id().map_or(0, |u| u.as_bytes()[0]),
+            ints: doc
+                .root()
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    Value::Int64(n) => Some((k.to_owned(), n)),
+                    _ => None,
+                })
+                .collect(),
+        });
+        Ok(ControlFlow::Continue(()))
+    })?;
+    ensure!(n == u64::try_from(out.len())?, "return value != callbacks");
+    Ok(out)
+}
+
+fn run(db: &Database, text: &str) -> Result<Vec<Row>> {
+    run_on(db, "m", text)
+}
+
+/// The first byte of each `_id` (the `n` of `doc(n)`).
+fn ids(docs: &[Row]) -> Vec<u8> {
+    docs.iter().map(|r| r.id).collect()
+}
+
+/// The int64 field `name` of each document.
+fn field(docs: &[Row], name: &str) -> Result<Vec<i64>> {
+    docs.iter()
+        .map(|r| {
+            r.ints
+                .get(name)
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("missing {name}"))
+        })
+        .collect()
+}
+
+fn plan_text(db: &Database, text: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    parse_pipeline(text, &mut bytes)?;
+    let d = DocumentRef::parse(&bytes)?;
+    let Some(Value::Array(a)) = d.root().get("pipeline") else {
+        anyhow::bail!("no pipeline");
+    };
+    let p = Pipeline::new(a)?;
+    Ok(explain_aggregate(db, "m", &p, |plan| plan.to_string())?)
+}
+
+#[test]
+fn empty_pipeline_returns_all_in_id_order() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 12)?;
+    ensure!(ids(&run(&db, "[]")?) == (1..=12).collect::<Vec<u8>>());
+    Ok(())
+}
+
+#[test]
+fn match_filters() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 12)?;
+    ensure!(ids(&run(&db, r#"[{"$match": {"x": 0}}]"#)?) == [5, 10]);
+    ensure!(
+        ids(&run(
+            &db,
+            r#"[{"$match": {"x": 0}}, {"$match": {"y": {"$gt": 5}}}]"#
+        )?) == [10]
+    );
+    ensure!(run(&db, r#"[{"$match": {"x": 9}}]"#)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn project_skip_limit() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 12)?;
+    let out = run(&db, r#"[{"$project": {"y": 1}}]"#)?;
+    ensure!(out.len() == 12);
+    for r in &out {
+        ensure!(!r.ints.contains_key("x"));
+    }
+    ensure!(field(&out, "y")? == (1..=12).collect::<Vec<i64>>());
+    ensure!(ids(&run(&db, r#"[{"$skip": 10}]"#)?) == [11, 12]);
+    ensure!(run(&db, r#"[{"$skip": 12}]"#)?.is_empty());
+    ensure!(ids(&run(&db, r#"[{"$limit": 3}]"#)?) == [1, 2, 3]);
+    ensure!(ids(&run(&db, r#"[{"$skip": 2}, {"$limit": 3}]"#)?) == [3, 4, 5]);
+    ensure!(ids(&run(&db, r#"[{"$limit": 3}, {"$skip": 2}]"#)?) == [3]);
+    ensure!(
+        ids(&run(
+            &db,
+            r#"[{"$match": {"x": {"$gt": 0}}}, {"$skip": 1}, {"$limit": 2}]"#
+        )?) == [2, 3]
+    );
+    Ok(())
+}
+
+#[test]
+fn count_stage() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 12)?;
+    ensure!(field(&run(&db, r#"[{"$count": "n"}]"#)?, "n")? == [12]);
+    ensure!(
+        field(
+            &run(&db, r#"[{"$match": {"x": 0}}, {"$count": "total"}]"#)?,
+            "total"
+        )? == [2]
+    );
+    // Nothing in, nothing out.
+    ensure!(run(&db, r#"[{"$match": {"x": 9}}, {"$count": "n"}]"#)?.is_empty());
+    ensure!(run(&db, r#"[{"$skip": 99}, {"$count": "n"}]"#)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn blocking_stage_after_a_break() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 12)?;
+    // The $limit breaks the scan after 2 documents; $count still flushes.
+    ensure!(field(&run(&db, r#"[{"$limit": 2}, {"$count": "n"}]"#)?, "n")? == [2]);
+    // $count flushes one document into a $limit of 1.
+    ensure!(field(&run(&db, r#"[{"$count": "n"}, {"$limit": 1}]"#)?, "n")? == [12]);
+    // Two counts: the second counts the output of the first.
+    ensure!(field(&run(&db, r#"[{"$count": "a"}, {"$count": "b"}]"#)?, "b")? == [1]);
+    Ok(())
+}
+
+#[test]
+fn callback_break_stops_and_is_not_called_again() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 12)?;
+    let mut bytes = Vec::new();
+    parse_pipeline(r#"[{"$count": "a"}, {"$count": "b"}]"#, &mut bytes)?;
+    let d = DocumentRef::parse(&bytes)?;
+    let Some(Value::Array(a)) = d.root().get("pipeline") else {
+        anyhow::bail!("no pipeline");
+    };
+    let p = Pipeline::new(a)?;
+    let mut calls = 0;
+    let n = aggregate(&db, "m", &p, |_| {
+        calls += 1;
+        Ok(ControlFlow::Break(()))
+    })?;
+    ensure!(n == 1 && calls == 1);
+
+    // Break from the callback on a streaming pipeline stops after one call.
+    parse_pipeline("[]", &mut bytes)?;
+    let d = DocumentRef::parse(&bytes)?;
+    let Some(Value::Array(a)) = d.root().get("pipeline") else {
+        anyhow::bail!("no pipeline");
+    };
+    let p = Pipeline::new(a)?;
+    let mut calls = 0;
+    let n = aggregate(&db, "m", &p, |_| {
+        calls += 1;
+        Ok(ControlFlow::Break(()))
+    })?;
+    ensure!(n == 1 && calls == 1);
+    Ok(())
+}
+
+#[test]
+fn callback_error_is_returned() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 3)?;
+    let mut bytes = Vec::new();
+    parse_pipeline("[]", &mut bytes)?;
+    let d = DocumentRef::parse(&bytes)?;
+    let Some(Value::Array(a)) = d.root().get("pipeline") else {
+        anyhow::bail!("no pipeline");
+    };
+    let p = Pipeline::new(a)?;
+    let r = aggregate(&db, "m", &p, |_| Err(QueryError::ImmutableId));
+    ensure!(matches!(r, Err(QueryError::ImmutableId)));
+    Ok(())
+}
+
+#[test]
+fn sort_is_rejected_before_any_scan() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 3)?;
+    let r = run(&db, r#"[{"$match": {}}, {"$sort": {"x": 1}}]"#);
+    match r {
+        Err(e) => match e.downcast::<QueryError>()? {
+            QueryError::InvalidPipeline { path, reason } => {
+                ensure!(path == "1.$sort" && reason == "$sort not supported yet");
+            }
+            other => anyhow::bail!("{other:?}"),
+        },
+        Ok(_) => anyhow::bail!("expected an error"),
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_model() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let db = filled(&path, 3)?;
+    let r = run_on(&db, "nope", "[]");
+    match r {
+        Err(e) => ensure!(matches!(
+            e.downcast::<QueryError>()?,
+            QueryError::Catalog(CatalogError::ModelNotFound)
+        )),
+        Ok(_) => anyhow::bail!("expected ModelNotFound"),
+    }
+    Ok(())
+}
+
+#[test]
+fn sees_open_transaction_and_not_an_aborted_one() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let mut db = filled(&path, 3)?;
+    db.begin()?;
+    db.insert("m", id(9), &doc(9)?)?;
+    ensure!(ids(&run(&db, "[]")?) == [1, 2, 3, 9]);
+    ensure!(field(&run(&db, r#"[{"$count": "n"}]"#)?, "n")? == [4]);
+    db.abort()?;
+    ensure!(ids(&run(&db, "[]")?) == [1, 2, 3]);
+    Ok(())
+}
+
+#[test]
+fn doomed_transaction_fails() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let mut db = filled(&path, 1)?;
+    db.create_index("m", "by_y", &["y"], true)?;
+    db.begin()?;
+    // Same `y` as document 1: a duplicate key dooms the transaction.
+    let mut dup = Vec::new();
+    let mut b = DocumentBuilder::new(&mut dup);
+    b.key("_id")?;
+    b.uuid(id(2))?;
+    json::parse_into(r#"{"x":1,"y":1}"#, &mut b)?;
+    b.finish()?;
+    ensure!(matches!(
+        db.insert("m", id(2), &dup),
+        Err(CatalogError::DuplicateKey)
+    ));
+    let r = run(&db, "[]");
+    let Err(e) = r else {
+        anyhow::bail!("expected an error");
+    };
+    ensure!(format!("{e}").contains("Transaction aborted"), "{e:?}");
+    db.abort()?;
+    ensure!(ids(&run(&db, "[]")?) == [1]);
+    Ok(())
+}
+
+#[test]
+fn head_match_uses_an_index() -> Result<()> {
+    let (_d, path) = temp_db()?;
+    let mut db = filled(&path, 12)?;
+    let scan = plan_text(&db, r#"[{"$match": {"y": 7}}]"#)?;
+    ensure!(scan == "CollectionScan", "{scan}");
+    db.create_index("m", "by_y", &["y"], false)?;
+    let text = plan_text(&db, r#"[{"$match": {"y": 7}}]"#)?;
+    ensure!(text.starts_with("IndexScan by_y"), "{text}");
+    ensure!(ids(&run(&db, r#"[{"$match": {"y": 7}}]"#)?) == [7]);
+    // Only the head $match is planned.
+    let later = plan_text(&db, r#"[{"$skip": 0}, {"$match": {"y": 7}}]"#)?;
+    ensure!(later == "CollectionScan", "{later}");
+    ensure!(ids(&run(&db, r#"[{"$skip": 0}, {"$match": {"y": 7}}]"#)?) == [7]);
+    // The head $match runs on every candidate: an index range is not enough.
+    let out = run(&db, r#"[{"$match": {"y": {"$gt": 5}, "x": 0}}]"#)?;
+    ensure!(ids(&out) == [10]);
+    // `_id` plans.
+    let by_id = plan_text(
+        &db,
+        &format!(r#"[{{"$match": {{"_id": {{"$uuid": "{}"}}}}}}]"#, id(3)),
+    )?;
+    ensure!(by_id.starts_with("IdLookup"), "{by_id}");
+    Ok(())
+}
